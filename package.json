@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json.schemastore.org/package.json",
+  "name": "opencode-plugin-llama-cpp",
+  "version": "0.1.0",
+  "description": "OpenCode plugin for llama.cpp servers: model discovery, context/multimodal detection, auto-load, and model lifecycle management.",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "prettier": {
+    "semi": false,
+    "printWidth": 120
+  },
+  "license": "MIT",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "llama-cpp",
+    "llm",
+    "local-llm",
+    "openai-compatible"
+  ],
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "oxlint --max-warnings=0",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "vitest run",
+    "test:e2e": "vitest run --config vitest.e2e.config.ts",
+    "verify": "bun scripts/verify-server.ts",
+    "test:watch": "vitest",
+    "validate": "npm run typecheck && npm run lint && npm run format:check && npm run test"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": "^2.0.27 || ^0.0.0-dev",
+    "@opencode/schema": "^2.0.27 || ^0.0.0-dev",
+    "effect": "^4.0.0"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "^2.0.27 || ^0.0.0-dev",
+    "@opencode/schema": "^2.0.27 || ^0.0.0-dev",
+    "@tsconfig/bun": "1.0.9",
+    "@types/bun": "1.4.3",
+    "effect": "^4.0.0",
+    "oxlint": "^1.98.0",
+    "prettier": "^3.6.2",
+    "typescript": "^5.9.3",
+    "vitest": "^4.0.0"
+  }
+}

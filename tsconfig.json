@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json.schemastore.org/tsconfig.json",
+  "extends": "@tsconfig/bun/tsconfig.json",
+  "compilerOptions": {
+    // types: bun for @types/bun during development; the plugin code itself is
+    // runtime-agnostic (the OpenCode host runs it on bun, engines.node covers
+    // CI/dev tooling on node).
+    "types": ["bun"],
+    "noEmit": true,
+    "noUncheckedIndexedAccess": true
+  },
+  "include": ["src", "test", "scripts"]
+}

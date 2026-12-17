@@ -1,0 +1,743 @@
+import { afterEach, describe, expect, it, vi } from "vitest"
+import {
+  applyState,
+  baseURLFor,
+  behaviorOptions,
+  buildModels,
+  buildProviderInfo,
+  discoverInto,
+  DiscoveryManager,
+  mergedOverrides,
+  providerIdFor,
+  slugify,
+  type ProviderEditorLike,
+  type ServerState,
+} from "../../src/discovery"
+import { LlamaApiClient } from "../../src/api/client"
+import { behaviorFor } from "../../src/servers/behavior"
+import { parseConfig } from "../../src/config"
+import type { PluginConfig } from "../../src/types"
+import {
+  GENERIC_MODELS,
+  ROUTER_MODELS,
+  ROUTER_PROPS,
+  LLAMA_MODELS,
+  LLAMA_PROPS,
+  SINGLE_MODELS,
+  SINGLE_PROPS,
+  SWAP_MODELS,
+  SWAP_PROPS,
+  SWAP_RUNNING,
+  TEST_BASE_URL,
+  networkError,
+  routeFetch,
+  configFor,
+} from "./fixtures"
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.useRealTimers()
+})
+
+const stubServer = (router: Parameters<typeof routeFetch>[0]) => {
+  const { fetch, calls } = routeFetch(router)
+  vi.stubGlobal("fetch", fetch)
+  return { fetch, calls }
+}
+
+const llamaRouter = () => (url: string) => {
+  if (url.endsWith("/health")) return { body: { status: "ok" } }
+  if (url.endsWith("/v1/models")) return { body: LLAMA_MODELS }
+  if (url.endsWith("/props")) return { body: LLAMA_PROPS }
+  return undefined
+}
+
+const stateFor = (config: PluginConfig): ServerState => {
+  const server = config.servers[0]!
+  return {
+    server,
+    providerID: providerIdFor(server.name),
+    health: "unreachable",
+    mode: "generic",
+    models: [],
+    providerInfo: buildProviderInfo(server, providerIdFor(server.name)),
+    hash: "",
+    failing: false,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// IDs and URLs
+// ---------------------------------------------------------------------------
+
+describe("slugify / providerIdFor", () => {
+  it("lower-cases and dasherizes", () => {
+    expect(slugify("My Server")).toBe("my-server")
+    expect(slugify("lab_01 (remote)")).toBe("lab-01-remote")
+    expect(slugify("  spaced  ")).toBe("spaced")
+  })
+
+  it("falls back to 'server' for unusable names", () => {
+    expect(slugify("")).toBe("server")
+    expect(slugify("___")).toBe("server")
+    expect(providerIdFor("Local Lab")).toBe("llama-cpp-local-lab")
+  })
+})
+
+describe("baseURLFor", () => {
+  it("always ends with /v1 exactly once", () => {
+    expect(baseURLFor("http://192.0.2.10:18080")).toBe("http://192.0.2.10:18080/v1")
+    expect(baseURLFor("http://192.0.2.10:18080/")).toBe("http://192.0.2.10:18080/v1")
+    expect(baseURLFor("http://192.0.2.10:18080/v1")).toBe("http://192.0.2.10:18080/v1")
+    expect(baseURLFor("http://192.0.2.10:18080/proxy/v1/")).toBe("http://192.0.2.10:18080/proxy/v1")
+  })
+})
+
+describe("buildProviderInfo", () => {
+  it("builds an enabled openai-compatible provider record", () => {
+    const config = configFor()
+    const server = config.servers[0]!
+    const info = buildProviderInfo(server, "llama-cpp-test")
+    expect(info.id).toBe("llama-cpp-test")
+    expect(info.name).toBe("llama.cpp (test)")
+    expect(info.activation).toBe("enabled")
+    expect(info.package).toBe("@opencode/ai/providers/openai-compatible")
+    expect(info.settings).toMatchObject({ baseURL: `${TEST_BASE_URL}/v1`, provider: "llama-cpp-test" })
+    expect(info.headers).toBeUndefined()
+  })
+
+  it("carries resolved headers when present", () => {
+    const config = parseConfig({
+      servers: [{ url: TEST_BASE_URL, name: "test", headers: { "X-Proxy": "gateway" } }],
+    }).config
+    const info = buildProviderInfo(config.servers[0]!, "llama-cpp-test")
+    expect(info.headers).toEqual({ "X-Proxy": "gateway" })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Model building
+// ---------------------------------------------------------------------------
+
+const behaviorForRouter = (
+  router: Parameters<typeof routeFetch>[0],
+  mode: Parameters<typeof behaviorFor>[0],
+  config: PluginConfig = configFor(),
+) => {
+  stubServer(router)
+  const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
+  return behaviorFor(mode, client, behaviorOptions(config))
+}
+
+describe("buildModels", () => {
+  it("sanitizes malformed created values into released time (M2)", async () => {
+    // Model `created` is server-reported: strings/non-positives must not
+    // leak into time.released (the host schema is Int).
+    const behavior = behaviorForRouter(
+      (url) => (url.endsWith("/v1/models") ? { body: { object: "list", data: [] } } : undefined),
+      "generic",
+    )
+    const entries = [
+      { id: "sec", created: 1_700_000_000 },
+      { id: "ms", created: 1_700_000_000_000 },
+      { id: "str", created: "1700000000" },
+      { id: "neg", created: -5 },
+    ] as never[]
+    const models = await buildModels("p", entries, behavior, configFor())
+    const released = Object.fromEntries(models.map((m) => [m.id, m.time.released]))
+    expect(released).toEqual({ sec: 1_700_000_000_000, ms: 1_700_000_000_000, str: 0, neg: 0 })
+  })
+
+  it("builds definitions from a llama.cpp server", async () => {
+    const behavior = behaviorForRouter((url) => {
+      if (url.includes("/props?model=")) return { body: LLAMA_PROPS }
+      if (url.endsWith("/v1/models")) return { body: LLAMA_MODELS }
+      return undefined
+    }, "legacy")
+    const config = configFor()
+    const models = await buildModels("llama-cpp-test", LLAMA_MODELS.data as never[], behavior, config)
+    expect(models).toHaveLength(1)
+    expect(models[0]).toMatchObject({
+      id: "test-model-7b",
+      modelID: "test-model-7b",
+      providerID: "llama-cpp-test",
+      name: "test-model-7b",
+      type: "chat",
+      capabilities: { tools: true, input: ["text", "image", "video"], output: ["text"] },
+      limit: { context: 65536, output: 32768 },
+      status: "active",
+      enabled: true,
+    })
+    expect(models[0]!.cost).toEqual([])
+    // Reasoning model (caps.reasoning=true): effort variants for every level.
+    expect(models[0]!.variants).toEqual([
+      { id: "minimal", settings: { reasoningEffort: "minimal" } },
+      { id: "low", settings: { reasoningEffort: "low" } },
+      { id: "medium", settings: { reasoningEffort: "medium" } },
+      { id: "high", settings: { reasoningEffort: "high" } },
+      { id: "xhigh", settings: { reasoningEffort: "xhigh" } },
+      { id: "max", settings: { reasoningEffort: "max" } },
+    ])
+    expect(models[0]!.body).toBeUndefined()
+  })
+
+  it("builds no variants and a thinking-disabled body for non-reasoning models", async () => {
+    const modelsList = {
+      object: "list",
+      data: [{ id: "plain-model", object: "model", capabilities: { reasoning: false } }],
+    }
+    const behavior = behaviorForRouter(
+      (url) => (url.endsWith("/v1/models") ? { body: modelsList } : undefined),
+      "legacy",
+    )
+    const models = await buildModels("p", modelsList.data as never[], behavior, configFor())
+    expect(models[0]!.variants).toEqual([])
+    expect(models[0]!.body).toEqual({ chat_template_kwargs: { enable_thinking: false } })
+  })
+
+  it("skips the thinking-disabled body on generic servers", async () => {
+    // Generic (unknown-shape) servers get neither variants nor the
+    // llama.cpp-specific chat template kwargs.
+    const modelsList = {
+      object: "list",
+      data: [{ id: "plain-model", object: "model" }],
+    }
+    const behavior = behaviorForRouter(
+      (url) => (url.endsWith("/v1/models") ? { body: modelsList } : undefined),
+      "generic",
+    )
+    const models = await buildModels("p", modelsList.data as never[], behavior, configFor())
+    expect(models[0]!.variants).toEqual([])
+    expect(models[0]!.body).toBeUndefined()
+  })
+
+  it("narrows variants to server-reported effort levels", async () => {
+    const modelsList = {
+      object: "list",
+      data: [
+        { id: "efforts-model", object: "model", capabilities: { reasoning: true, reasoning_efforts: ["low", "high"] } },
+      ],
+    }
+    const behavior = behaviorForRouter(
+      (url) => (url.endsWith("/v1/models") ? { body: modelsList } : undefined),
+      "generic",
+    )
+    const models = await buildModels("p", modelsList.data as never[], behavior, configFor())
+    expect(models[0]!.variants).toEqual([
+      { id: "low", settings: { reasoningEffort: "low" } },
+      { id: "high", settings: { reasoningEffort: "high" } },
+    ])
+  })
+
+  it("keeps detected context over the contextSize override", async () => {
+    // meta.n_ctx is reported (16384); the override is a default and must not win.
+    const config = configFor({ overrides: { "test-model-7b": { contextSize: 8192 } } })
+    const behavior = behaviorForRouter(
+      (url) => {
+        if (url.includes("/props?model=")) return { body: SINGLE_PROPS }
+        if (url.endsWith("/v1/models")) return { body: SINGLE_MODELS }
+        return undefined
+      },
+      "single",
+      config,
+    )
+    const models = await buildModels("llama-cpp-test", SINGLE_MODELS.data as never[], behavior, config)
+    expect(models[0]!.limit.context).toBe(16384)
+  })
+
+  it("applies the contextSize override when detection reported nothing", async () => {
+    const modelsList = { object: "list", data: [{ id: "silent-model", object: "model" }] }
+    const config = configFor({ overrides: { "silent-model": { contextSize: 8192 } } })
+    const behavior = behaviorForRouter(
+      (url) => (url.endsWith("/v1/models") ? { body: modelsList } : undefined),
+      "generic",
+      config,
+    )
+    const models = await buildModels("p", modelsList.data as never[], behavior, config)
+    expect(models[0]!.limit).toEqual({ context: 8192, output: 8192 })
+  })
+
+  it("applies the maxTokens override", async () => {
+    const behavior = behaviorForRouter((url) => {
+      if (url.includes("/props?model=")) return { body: LLAMA_PROPS }
+      if (url.endsWith("/v1/models")) return { body: LLAMA_MODELS }
+      return undefined
+    }, "legacy")
+    const config = configFor({ overrides: { "test-model-7b": { maxTokens: 4096, name: "Qwen Test" } } })
+    const models = await buildModels("llama-cpp-test", LLAMA_MODELS.data as never[], behavior, config)
+    expect(models[0]!.limit.output).toBe(4096)
+    expect(models[0]!.name).toBe("Qwen Test")
+  })
+
+  it("applies the user filter and sort order", async () => {
+    const modelsList = {
+      object: "list",
+      data: [
+        { id: "zeta-7b", object: "model" },
+        { id: "alpha-7b", object: "model" },
+        { id: "other-model", object: "model" },
+      ],
+    }
+    const behavior = behaviorForRouter(
+      (url) => (url.endsWith("/v1/models") ? { body: modelsList } : undefined),
+      "generic",
+    )
+    const all = await buildModels("p", modelsList.data as never[], behavior, configFor({ sortBy: "desc" }))
+    expect(all.map((m) => m.id)).toEqual(["zeta-7b", "other-model", "alpha-7b"])
+
+    const filtered = await buildModels("p", modelsList.data as never[], behavior, configFor({ filter: ["-7b"] }))
+    expect(filtered.map((m) => m.id)).toEqual(["alpha-7b", "zeta-7b"])
+  })
+
+  it("skips embedding models", async () => {
+    const modelsList = {
+      object: "list",
+      data: [
+        { id: "chat-model", object: "model", capabilities: { chat: true, embedding: false } },
+        { id: "embed-model", object: "model", capabilities: { chat: false, embedding: true } },
+      ],
+    }
+    const behavior = behaviorForRouter(
+      (url) => (url.endsWith("/v1/models") ? { body: modelsList } : undefined),
+      "generic",
+    )
+    const models = await buildModels("p", modelsList.data as never[], behavior, configFor())
+    expect(models.map((m) => m.id)).toEqual(["chat-model"])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// discoverInto
+// ---------------------------------------------------------------------------
+
+describe("discoverInto", () => {
+  it("discovers a healthy server and reports the change", async () => {
+    stubServer(llamaRouter())
+    const config = configFor()
+    const state = stateFor(config)
+    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
+    const logs: string[] = []
+
+    expect(await discoverInto(state, config, client, (m) => logs.push(m))).toBe(true)
+    expect(state.mode).toBe("legacy")
+    expect(state.health).toBe("ok")
+    expect(state.models).toHaveLength(1)
+    expect(state.hash.length).toBeGreaterThan(0)
+    expect(logs).toEqual([])
+  })
+
+  it("reports no change on an identical second pass", async () => {
+    stubServer(llamaRouter())
+    const config = configFor()
+    const state = stateFor(config)
+    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
+    await discoverInto(state, config, client, () => {})
+    expect(await discoverInto(state, config, client, () => {})).toBe(false)
+  })
+
+  it("keeps last-known-good models through an outage and logs once", async () => {
+    let down = false
+    const { fetch } = routeFetch((url) => {
+      if (down) return networkError()
+      return llamaRouter()(url)
+    })
+    vi.stubGlobal("fetch", fetch)
+    const config = configFor()
+    const state = stateFor(config)
+    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
+    const logs: string[] = []
+
+    await discoverInto(state, config, client, (m) => logs.push(m))
+    down = true
+    expect(await discoverInto(state, config, client, (m) => logs.push(m))).toBe(false)
+    expect(state.models).toHaveLength(1) // last-known-good kept
+    expect(state.failing).toBe(true)
+    expect(logs.filter((l) => l.includes("unhealthy"))).toHaveLength(1)
+
+    // Further failures stay silent until recovery.
+    await discoverInto(state, config, client, (m) => logs.push(m))
+    expect(logs.filter((l) => l.includes("unhealthy"))).toHaveLength(1)
+
+    down = false
+    expect(await discoverInto(state, config, client, (m) => logs.push(m))).toBe(false) // same inventory
+    expect(state.failing).toBe(false)
+    expect(logs.some((l) => l.includes("recovered"))).toBe(true)
+  })
+
+  it("degrades via the outer catch when bare /props returns a non-object", async () => {
+    // Coverage gap: discoverInto's last-resort catch. A JSON string body on
+    // bare /props reaches detectMode, where the `in` operator throws on the
+    // primitive — the pass must fail gracefully (logged, inventory kept).
+    const { fetch } = routeFetch((url) => {
+      if (url.endsWith("/health")) return { body: { status: "ok" } }
+      if (url.endsWith("/v1/models")) return { body: LLAMA_MODELS }
+      if (url.endsWith("/props")) return { body: "just-a-string" }
+      return undefined
+    })
+    vi.stubGlobal("fetch", fetch)
+    const config = configFor()
+    const state = stateFor(config)
+    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
+    const logs: string[] = []
+
+    expect(await discoverInto(state, config, client, (m) => logs.push(m))).toBe(false)
+    expect(state.failing).toBe(true)
+    expect(logs.some((m) => m.includes("discovery failed"))).toBe(true)
+  })
+
+  it("keeps inventory and mode through a transient /v1/models failure", async () => {
+    // Regression: a failed models fetch degraded to an empty list while health
+    // stayed ok, silently emptying the provider inventory mid-session.
+    let modelsDown = false
+    const { fetch } = routeFetch((url) => {
+      if (url.endsWith("/health")) return { body: { status: "ok" } }
+      if (url.endsWith("/v1/models")) {
+        return modelsDown ? { status: 500, body: { error: { message: "boom" } } } : { body: LLAMA_MODELS }
+      }
+      if (url.endsWith("/props")) return { body: LLAMA_PROPS }
+      return undefined
+    })
+    vi.stubGlobal("fetch", fetch)
+    const config = configFor()
+    const state = stateFor(config)
+    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
+    const logs: string[] = []
+
+    expect(await discoverInto(state, config, client, (m) => logs.push(m))).toBe(true)
+    expect(state.models).toHaveLength(1)
+
+    modelsDown = true
+    // The empty list means "fetch failed", not "no models": last-known-good survives.
+    expect(await discoverInto(state, config, client, (m) => logs.push(m))).toBe(false)
+    expect(state.models).toHaveLength(1)
+    expect(state.mode).toBe("legacy")
+    expect(state.failing).toBe(true)
+    expect(logs.filter((l) => l.includes("model list fetch failed"))).toHaveLength(1)
+
+    // Further failures stay silent until recovery.
+    await discoverInto(state, config, client, (m) => logs.push(m))
+    expect(logs.filter((l) => l.includes("model list fetch failed"))).toHaveLength(1)
+
+    modelsDown = false
+    expect(await discoverInto(state, config, client, (m) => logs.push(m))).toBe(false) // same inventory
+    expect(state.failing).toBe(false)
+    expect(logs.some((l) => l.includes("recovered"))).toBe(true)
+  })
+
+  it("retains mode AND model definitions through a transient /props failure", async () => {
+    // Regression (review issue 2): behaviorFor/hashOf used probe.mode, so a
+    // props blip degraded the inventory (fallback context, dropped body
+    // overlay) and caused two reloads despite mode retention. The retained
+    // state.mode must drive the inventory build too.
+    const modelsList = {
+      object: "list",
+      data: [{ id: "plain-model", object: "model", max_model_len: 8192, capabilities: { reasoning: false } }],
+    }
+    // Minimal props: build_info (legacy detection) without modalities, so the
+    // props-up and props-down passes must produce identical definitions.
+    const minimalProps = { build_info: "test-build 0.0.0" }
+    let propsDown = false
+    const { fetch } = routeFetch((url) => {
+      if (url.endsWith("/health")) return { body: { status: "ok" } }
+      if (url.endsWith("/v1/models")) return { body: modelsList }
+      if (url.endsWith("/props")) {
+        return propsDown ? { status: 500, body: { error: { message: "boom" } } } : { body: minimalProps }
+      }
+      return undefined
+    })
+    vi.stubGlobal("fetch", fetch)
+    const config = configFor()
+    const state = stateFor(config)
+    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
+
+    expect(await discoverInto(state, config, client, () => {})).toBe(true)
+    expect(state.mode).toBe("legacy")
+    expect(state.models[0]!.limit.context).toBe(8192)
+    expect(state.models[0]!.body).toEqual({ chat_template_kwargs: { enable_thinking: false } })
+    expect(state.models[0]!.variants).toEqual([])
+
+    propsDown = true
+    // Props blip: mode, context, body overlay, and variants all retained;
+    // the inventory is unchanged, so NO reload fires.
+    expect(await discoverInto(state, config, client, () => {})).toBe(false)
+    expect(state.mode).toBe("legacy")
+    expect(state.health).toBe("ok")
+    expect(state.failing).toBe(false) // a props blip is not an outage
+    expect(state.models[0]!.limit.context).toBe(8192)
+    expect(state.models[0]!.body).toEqual({ chat_template_kwargs: { enable_thinking: false } })
+    expect(state.models[0]!.variants).toEqual([])
+
+    propsDown = false
+    expect(await discoverInto(state, config, client, () => {})).toBe(false)
+    expect(state.mode).toBe("legacy")
+  })
+
+  it("retains the mode through an empty-body 2xx /props response (L1)", async () => {
+    // A proxy answering /props with 200 + empty body must not flip a known
+    // mode to generic: the props did not answer usefully.
+    let propsEmpty = false
+    const { fetch } = routeFetch((url) => {
+      if (url.endsWith("/health")) return { body: { status: "ok" } }
+      if (url.endsWith("/v1/models")) return { body: LLAMA_MODELS }
+      if (url.endsWith("/props")) return propsEmpty ? { status: 200, text: "" } : { body: LLAMA_PROPS }
+      return undefined
+    })
+    vi.stubGlobal("fetch", fetch)
+    const config = configFor()
+    const state = stateFor(config)
+    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
+
+    expect(await discoverInto(state, config, client, () => {})).toBe(true)
+    expect(state.mode).toBe("legacy")
+
+    propsEmpty = true
+    await discoverInto(state, config, client, () => {})
+    expect(state.mode).toBe("legacy") // retained, not flipped to generic
+  })
+
+  it("reports a change when the mode changes", async () => {
+    let swap = false
+    const { fetch } = routeFetch((url) => {
+      if (url.endsWith("/health")) return { body: { status: "ok" } }
+      if (swap) {
+        if (url.endsWith("/props")) return { body: SWAP_PROPS }
+        if (url.endsWith("/v1/models")) return { body: SWAP_MODELS }
+        if (url.endsWith("/running")) return { body: SWAP_RUNNING }
+        return undefined
+      }
+      return llamaRouter()(url)
+    })
+    vi.stubGlobal("fetch", fetch)
+    const config = configFor()
+    const state = stateFor(config)
+    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
+
+    await discoverInto(state, config, client, () => {})
+    expect(state.mode).toBe("legacy")
+    swap = true
+    expect(await discoverInto(state, config, client, () => {})).toBe(true)
+    expect(state.mode).toBe("llama-swap")
+    expect(state.models.map((m) => m.id)).toContain("swap-local-8b")
+  })
+
+  it("never throws on unexpected failures", async () => {
+    const { fetch } = routeFetch(() => {
+      throw networkError("boom")
+    })
+    vi.stubGlobal("fetch", fetch)
+    const config = configFor()
+    const state = stateFor(config)
+    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
+    const logs: string[] = []
+    expect(await discoverInto(state, config, client, (m) => logs.push(m))).toBe(false)
+    expect(logs).toHaveLength(1)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// DiscoveryManager
+// ---------------------------------------------------------------------------
+
+describe("DiscoveryManager", () => {
+  const twoServers = [
+    { url: "http://192.0.2.10:18080", name: "local" },
+    { url: "http://192.0.2.11:18080", name: "remote" },
+  ]
+
+  it("keeps provider IDs unique even with duplicate server names", () => {
+    const config = parseConfig({
+      servers: [
+        { url: "http://192.0.2.10:18080", name: "lab" },
+        { url: "http://192.0.2.11:18080", name: "lab" },
+      ],
+    }).config
+    const manager = new DiscoveryManager(config.servers, config)
+    const ids = manager.state().map((s) => s.providerID)
+    expect(ids).toEqual(["llama-cpp-lab", "llama-cpp-lab-2"])
+  })
+
+  it("discovers each server independently", async () => {
+    const { fetch } = routeFetch((url) => {
+      if (url.startsWith("http://192.0.2.10")) return llamaRouter()(url)
+      if (url.startsWith("http://192.0.2.11")) {
+        if (url.endsWith("/health")) return { body: { status: "ok" } }
+        if (url.endsWith("/v1/models")) return { body: GENERIC_MODELS }
+        return undefined // no /props -> generic mode
+      }
+      return undefined
+    })
+    vi.stubGlobal("fetch", fetch)
+    const config = parseConfig({ servers: twoServers }).config
+    const manager = new DiscoveryManager(config.servers, config)
+    const states = await manager.discoverAll()
+    expect(states).toHaveLength(2)
+    const local = states.find((s) => s.providerID === "llama-cpp-local")
+    const remote = states.find((s) => s.providerID === "llama-cpp-remote")
+    expect(local?.mode).toBe("legacy")
+    expect(local?.models).toHaveLength(1)
+    expect(remote?.mode).toBe("generic")
+    expect(remote?.models).toHaveLength(1)
+  })
+
+  it("fires onChange only when an inventory changed", async () => {
+    let down = false
+    const { fetch } = routeFetch((url) => {
+      if (down) return networkError()
+      return llamaRouter()(url)
+    })
+    vi.stubGlobal("fetch", fetch)
+    const config = parseConfig({ servers: twoServers.slice(0, 1) }).config
+    let changes = 0
+    const manager = new DiscoveryManager(config.servers, config, { onChange: () => changes++ })
+
+    await manager.discoverAll()
+    expect(changes).toBe(0) // initial pass does not fire onChange
+
+    expect(await manager.poll()).toBe(false) // identical
+    expect(changes).toBe(0)
+
+    down = true
+    expect(await manager.poll()).toBe(false) // outage keeps inventory
+    expect(changes).toBe(0)
+    down = false
+    expect(await manager.poll()).toBe(false) // recovered, same inventory
+    expect(changes).toBe(0)
+  })
+
+  it("does not fire onChange after stop(), even for an in-flight poll", async () => {
+    stubServer(llamaRouter())
+    const config = parseConfig({ servers: twoServers.slice(0, 1) }).config
+    let changes = 0
+    const manager = new DiscoveryManager(config.servers, config, { onChange: () => changes++ })
+    // A stopped manager must stay quiet: a poll that discovers the first
+    // inventory reports the change but fires no provider reload.
+    manager.stop()
+    expect(await manager.poll()).toBe(true)
+    expect(changes).toBe(0)
+  })
+
+  it("start/stop controls the polling loop", async () => {
+    vi.useFakeTimers()
+    const { fetch } = routeFetch(llamaRouter())
+    vi.stubGlobal("fetch", fetch)
+    const config = parseConfig({ servers: twoServers.slice(0, 1) }).config
+    let changes = 0
+    const manager = new DiscoveryManager(config.servers, config, { onChange: () => changes++ })
+    await manager.discoverAll()
+
+    manager.start(1000)
+    // Change the underlying inventory, then let one tick pass.
+    stubServer((url) => {
+      if (url.endsWith("/health")) return { body: { status: "ok" } }
+      if (url.endsWith("/v1/models")) return { body: { object: "list", data: [{ id: "new-model", object: "model" }] } }
+      if (url.endsWith("/props")) return { body: LLAMA_PROPS }
+      return undefined
+    })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(changes).toBe(1)
+
+    manager.stop()
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(changes).toBe(1) // no further polls after stop
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Per-server overrides
+// ---------------------------------------------------------------------------
+
+describe("per-server overrides", () => {
+  it("layers server overrides over global ones in behaviorFor", async () => {
+    const { fetch } = routeFetch((url, method) => {
+      if (method === "POST") return { body: { success: true } }
+      if (url.endsWith("/health")) return { body: { status: "ok" } }
+      if (url.endsWith("/props")) return { body: ROUTER_PROPS }
+      if (url.endsWith("/v1/models")) return { body: ROUTER_MODELS }
+      return undefined
+    })
+    vi.stubGlobal("fetch", fetch)
+    const config = parseConfig({
+      overrides: { "*": { tools: false } },
+      servers: [{ url: TEST_BASE_URL, name: "test", overrides: { "router-model-8b": { tools: true } } }],
+    }).config
+    const manager = new DiscoveryManager(config.servers, config)
+    await manager.discoverAll()
+    const behavior = manager.behaviorFor("llama-cpp-test")
+    expect(behavior).toBeDefined()
+    // Server-specific override wins over the global wildcard.
+    expect(await behavior!.toolsSupported("router-model-8b")).toBe(true)
+    // Global wildcard still applies to other models on the server.
+    expect(await behavior!.toolsSupported("router-loaded-8b")).toBe(false)
+  })
+
+  it("applies the wildcard default in buildModels", async () => {
+    const modelsList = { object: "list", data: [{ id: "any-model", object: "model" }] }
+    const behavior = behaviorForGeneric(modelsList)
+    const config = configFor({ overrides: { "*": { name: "Default Name", maxTokens: 2048 } } })
+    const models = await buildModels("p", modelsList.data as never[], behavior, config)
+    expect(models[0]!.name).toBe("Default Name")
+    expect(models[0]!.limit.output).toBe(2048)
+  })
+
+  it("merges server overrides field-by-field over global ones", () => {
+    // Same model key in both layers: fields compose (server wins per field),
+    // so a global contextSize + per-server maxTokens both survive.
+    const config = parseConfig({
+      overrides: { qwen: { contextSize: 65536 } },
+      servers: [{ url: TEST_BASE_URL, overrides: { qwen: { maxTokens: 4096 } } }],
+    }).config
+    const merged = mergedOverrides(config, config.servers[0]!)
+    expect(merged["qwen"]).toEqual({ contextSize: 65536, maxTokens: 4096 })
+  })
+})
+
+/** Generic-mode behavior over a fixed models list (no /props). */
+function behaviorForGeneric(modelsList: unknown) {
+  const { fetch } = routeFetch((url) => (url.endsWith("/v1/models") ? { body: modelsList } : undefined))
+  vi.stubGlobal("fetch", fetch)
+  const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
+  return behaviorFor("generic", client, {
+    defaultContextSize: 128_000,
+    loadPollIntervalMs: 100,
+    loadPollTimeoutMs: 1000,
+  })
+}
+
+// ---------------------------------------------------------------------------
+// applyState
+// ---------------------------------------------------------------------------
+
+const editor = (existing: Record<string, unknown> = {}): ProviderEditorLike & { added: unknown[] } => {
+  const added: unknown[] = []
+  return {
+    added,
+    get: (id: string) => existing[id],
+    add: (input: unknown) => added.push(input),
+  }
+}
+
+describe("applyState", () => {
+  it("skips empty inventories for unknown providers", () => {
+    const state = stateFor(configFor())
+    state.models = []
+    const ed = editor()
+    applyState(ed, state)
+    expect(ed.added).toHaveLength(0)
+  })
+
+  it("adds providers with models", () => {
+    const state = stateFor(configFor())
+    state.models = [{ id: "m", modelID: "m", providerID: state.providerID } as never]
+    const ed = editor()
+    applyState(ed, state)
+    expect(ed.added).toHaveLength(1)
+  })
+
+  it("replaces an existing provider even when its inventory emptied", () => {
+    const state = stateFor(configFor())
+    state.models = []
+    const ed = editor({ [state.providerID]: { models: new Map() } })
+    applyState(ed, state)
+    expect(ed.added).toHaveLength(1)
+  })
+})
