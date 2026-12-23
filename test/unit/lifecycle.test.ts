@@ -60,6 +60,22 @@ describe("modelRef extraction", () => {
 })
 
 describe("ensureLoaded", () => {
+  it("never throws when behaviorFor throws (failure comes back on the result)", async () => {
+    vi.stubGlobal("fetch", routeFetch(() => undefined).fetch)
+    const config = configFor()
+    const manager = await managerFor(config)
+    vi.spyOn(manager, "behaviorFor").mockImplementation(() => {
+      throw new Error("behavior lookup exploded")
+    })
+    const deps = makeDeps(manager, config)
+    const result = await ensureLoaded(deps, "llama-cpp-test", "router-model-8b")
+    expect(result.loaded).toBe(false)
+    expect(result.error).toBe("behavior lookup exploded")
+    expect(result.skipped).toBeUndefined()
+    // The failure is recorded for the cooldown, like any other load failure.
+    expect(deps.loadFailures.get("llama-cpp-test/router-model-8b")?.error).toBe("behavior lookup exploded")
+  })
+
   it("skips unmanaged providers", async () => {
     vi.stubGlobal("fetch", routeFetch(() => undefined).fetch)
     const config = configFor()
@@ -142,6 +158,20 @@ describe("ensureLoaded", () => {
     const third = await ensureLoaded(deps, "llama-cpp-test", "router-model-8b")
     expect(third.cooledDown).toBeUndefined()
     expect(calls.filter((c) => c.method === "POST" && c.url.endsWith("/models/load"))).toHaveLength(2)
+  })
+
+  it("waits for an in-flight load instead of returning the cooldown failure", async () => {
+    // A failed load arms the cooldown; an explicit load started afterwards
+    // (in-flight) must be awaited by automatic callers, not cut off by the
+    // stale failure.
+    routerServer()
+    const config = configFor()
+    const manager = await managerFor(config)
+    const deps = makeDeps(manager, config)
+    deps.loadFailures.set("llama-cpp-test/router-model-8b", { at: Date.now(), error: "Model loading failed" })
+    deps.inflight.set("llama-cpp-test/router-model-8b", Promise.resolve({ loaded: true }))
+    const result = await ensureLoaded(deps, "llama-cpp-test", "router-model-8b")
+    expect(result).toEqual({ loaded: true })
   })
 
   it("explicit (tool) loads bypass the cooldown", async () => {
@@ -247,6 +277,19 @@ describe("ensureLoaded", () => {
     expect(result.cancelled).toBe(true)
     expect(result.started).toBe(false)
     expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/models/load"))).toBe(false)
+  })
+
+  it("reports started when a pre-aborted caller joins an in-flight load", async () => {
+    routerServer()
+    const config = configFor()
+    const manager = await managerFor(config)
+    const deps = makeDeps(manager, config)
+    deps.inflight.set("llama-cpp-test/router-model-8b", new Promise<never>(() => {}))
+    const controller = new AbortController()
+    controller.abort()
+    const result = await ensureLoaded(deps, "llama-cpp-test", "router-model-8b", controller.signal)
+    expect(result.cancelled).toBe(true)
+    expect(result.started).toBe(true)
   })
 })
 
@@ -455,6 +498,34 @@ describe("wireLifecycle", () => {
     // Within the cooldown window the repeat is quiet (no second log).
     await host.requestHook!({ model: { providerID: "llama-cpp-test", id: "router-model-8b" } })
     expect(logs.filter((m) => m.includes("pre-request load failed"))).toHaveLength(1)
+  })
+
+  it("aborts the selection subscription when hook() throws synchronously", async () => {
+    routerServer()
+    const config = configFor()
+    const manager = await managerFor(config)
+    const deps = makeDeps(manager, config)
+    let subscribeSignal: AbortSignal | undefined
+    const ctx = {
+      event: {
+        subscribe: (options?: { signal?: AbortSignal }) => {
+          subscribeSignal = options?.signal
+          return {
+            [Symbol.asyncIterator]: () => ({
+              next: async () => ({ done: true as const, value: undefined }),
+            }),
+          }
+        },
+      },
+      session: {
+        hook: () => {
+          throw new Error("hook exploded synchronously")
+        },
+      },
+    } as unknown as SetupContext
+
+    await expect(wireLifecycle(ctx, deps)).rejects.toThrow("hook exploded synchronously")
+    expect(subscribeSignal?.aborted).toBe(true)
   })
 
   it("logs and stops the selection listener when the event iterator crashes", async () => {

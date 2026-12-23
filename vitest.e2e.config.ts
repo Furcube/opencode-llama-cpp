@@ -3,8 +3,9 @@ import { defineConfig } from "vitest/config"
 /**
  * E2E suite config — the ONLY suite allowed to use a real server.
  *
- * The target comes from `LLAMA_E2E_URL`; when it is not set, the suite is
- * SKIPPED (with a printed indication via globalSetup) instead of failing.
+ * The target comes from `LLAMA_E2E_URL`; when it is not set, the suite
+ * runs against the in-process SANITY mock (with a printed banner via
+ * globalSetup) instead of failing or being skipped.
  * There is deliberately no dangerous-vs-safe URL detection: when set, the
  * suite always runs its full set — including lifecycle load/unload — against
  * the configured URL. Point it at a test server.

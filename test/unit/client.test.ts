@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { ApiError, errorMessage, LlamaApiClient } from "../../src/api/client"
-import { asModelsList, asProps } from "../../src/api/endpoints"
+import { asHealth, asModelsList, asProps, asRunning } from "../../src/api/endpoints"
 import { LLAMA_MODELS, LLAMA_PROPS, TEST_BASE_URL, networkError, routeFetch, timeoutError } from "./fixtures"
 
 afterEach(() => {
@@ -72,12 +72,32 @@ describe("LlamaApiClient requests", () => {
     expect(calls[0]!.init.body).toBe(JSON.stringify({ model: "test-model-7b" }))
   })
 
+  it("treats a 2xx plain-text body as success for lifecycle calls", async () => {
+    const { fetch } = routeFetch(() => ({ text: "ok" }))
+    vi.stubGlobal("fetch", fetch)
+    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
+    await expect(client.loadModel("test-model-7b")).resolves.toBeUndefined()
+    await expect(client.unloadModel("test-model-7b")).resolves.toBeUndefined()
+    await expect(client.swapLoad("swap-local-8b")).resolves.toBeUndefined()
+    await expect(client.swapUnload("swap-local-8b")).resolves.toBeUndefined()
+  })
+
+  it("still classifies non-2xx lifecycle responses as http errors", async () => {
+    const { fetch } = routeFetch(() => ({ status: 500, text: "boom" }))
+    vi.stubGlobal("fetch", fetch)
+    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
+    const err = await client.loadModel("test-model-7b").catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(ApiError)
+    expect((err as ApiError).kind).toBe("http")
+    expect((err as ApiError).status).toBe(500)
+  })
+
   it("uses the per-call timeout override when given", async () => {
     const { fetch } = routeFetch(() => ({ body: {} }))
     vi.stubGlobal("fetch", fetch)
     const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
     // The override only affects the abort signal; assert it does not break the call.
-    await client.swapLoad("swap-local-8b", 60_000)
+    await client.swapLoad("swap-local-8b", { timeoutMs: 60_000 })
     expect(fetch).toHaveBeenCalledTimes(1)
   })
 
@@ -128,6 +148,30 @@ describe("LlamaApiClient requests", () => {
     const props = await client.propsForModel("model-a")
     expect(props).toEqual(LLAMA_PROPS)
     expect(calls.filter((call) => call.url.includes("/props"))).toHaveLength(2)
+  })
+
+  it("returns undefined for non-object health/running bodies", async () => {
+    vi.stubGlobal("fetch", routeFetch(() => ({ body: "just-a-string" })).fetch)
+    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
+    await expect(client.health()).resolves.toBeUndefined()
+    await expect(client.running()).resolves.toBeUndefined()
+  })
+
+  it("does not resurrect a rejected props entry after two failing live probes", async () => {
+    const { fetch, calls } = routeFetch((url) =>
+      url.includes("/props") ? { status: 500, body: { error: "boom" } } : undefined,
+    )
+    vi.stubGlobal("fetch", fetch)
+    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
+    const results = await Promise.allSettled([
+      client.propsForModel("model-a", { live: true }),
+      client.propsForModel("model-a", { live: true }),
+    ])
+    expect(results.every((r) => r.status === "rejected")).toBe(true)
+    // A rejected previous entry must not be restored into the cache: the
+    // next call goes to the wire again instead of returning a dead promise.
+    await expect(client.propsForModel("model-a")).rejects.toThrow()
+    expect(calls.filter((call) => call.url.includes("/props"))).toHaveLength(3)
   })
 
   it("lets a lowercase custom authorization header override the bearer (L6)", async () => {
@@ -188,6 +232,67 @@ describe("LlamaApiClient requests", () => {
     const [a, b] = await Promise.all([client.models(), client.models()])
     expect(calls.filter((call) => call.url.endsWith("/v1/models"))).toHaveLength(1)
     expect(a).toEqual(b)
+  })
+
+  it("bypasses the models memo for caller-bound probes", async () => {
+    const { fetch, calls } = routeFetch(() => ({ body: LLAMA_MODELS }))
+    vi.stubGlobal("fetch", fetch)
+    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
+    await client.models()
+    await client.models()
+    expect(calls.filter((c) => c.url.endsWith("/v1/models"))).toHaveLength(1)
+    // A deadline-bound probe must refetch, not reuse a promise that may
+    // outlive the caller's budget.
+    await client.models({ timeoutMs: 1000 })
+    expect(calls.filter((c) => c.url.endsWith("/v1/models"))).toHaveLength(2)
+  })
+
+  it("bypasses the models memo with { live: true } and refreshes it", async () => {
+    const { fetch, calls } = routeFetch(() => ({ body: LLAMA_MODELS }))
+    vi.stubGlobal("fetch", fetch)
+    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
+    await client.models()
+    await client.models()
+    expect(calls.filter((c) => c.url.endsWith("/v1/models"))).toHaveLength(1)
+    // A live fetch must refetch, not reuse the discovery-pass memo.
+    await client.models({ live: true })
+    expect(calls.filter((c) => c.url.endsWith("/v1/models"))).toHaveLength(2)
+    // The live fetch refreshed the memo: a plain call is served from cache.
+    await client.models()
+    expect(calls.filter((c) => c.url.endsWith("/v1/models"))).toHaveLength(2)
+  })
+
+  it("does not cache caller-bound propsForModel probes", async () => {
+    const { fetch, calls } = routeFetch(() => ({ body: LLAMA_PROPS }))
+    vi.stubGlobal("fetch", fetch)
+    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
+    // A deadline-bound probe fetches, but its promise must not be written
+    // into the memo: an unbound caller must not inherit its deadline.
+    await client.propsForModel("model-a", { timeoutMs: 1000 })
+    expect(calls.filter((call) => call.url.includes("/props"))).toHaveLength(1)
+    await client.propsForModel("model-a")
+    expect(calls.filter((call) => call.url.includes("/props"))).toHaveLength(2)
+    // The unbound fetch is memoized as usual.
+    await client.propsForModel("model-a")
+    expect(calls.filter((call) => call.url.includes("/props"))).toHaveLength(2)
+  })
+
+  it("does not let a caller-bound propsForModel failure evict a cached entry", async () => {
+    let fail = false
+    const { fetch, calls } = routeFetch((url) => {
+      if (url.includes("/props")) {
+        return fail ? { status: 500, body: { error: "boom" } } : { body: LLAMA_PROPS }
+      }
+      return undefined
+    })
+    vi.stubGlobal("fetch", fetch)
+    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
+    await client.propsForModel("model-a")
+    fail = true
+    await expect(client.propsForModel("model-a", { timeoutMs: 1000 })).rejects.toThrow()
+    // The cached entry survives: the next unbound call is served from memo.
+    await expect(client.propsForModel("model-a")).resolves.toEqual(LLAMA_PROPS)
+    expect(calls.filter((call) => call.url.includes("/props"))).toHaveLength(2)
   })
 
   it("invalidates caches after a successful swapLoad (a lifecycle GET)", async () => {
@@ -295,6 +400,16 @@ describe("asModelsList / asProps", () => {
     expect(asProps(42)).toBeUndefined()
     expect(asProps(null)).toBeUndefined()
   })
+
+  it("rejects non-object health/running bodies", () => {
+    expect(asHealth({ status: "ok" })).toEqual({ status: "ok" })
+    expect(asHealth("ok")).toBeUndefined()
+    expect(asHealth([])).toBeUndefined()
+    expect(asHealth(undefined)).toBeUndefined()
+    expect(asRunning({ running: [] })).toEqual({ running: [] })
+    expect(asRunning("nope")).toBeUndefined()
+    expect(asRunning(42)).toBeUndefined()
+  })
 })
 
 describe("LlamaApiClient models cache", () => {
@@ -336,7 +451,7 @@ describe("LlamaApiClient models cache", () => {
     const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
 
     const first = client.models().catch((e) => e) // pending1 — fails
-    client.invalidateModelsCache() // invalidate while pending1 is in flight
+    client.invalidateCaches() // invalidate while pending1 is in flight
     const firstErr = await first
     expect(firstErr).toBeInstanceOf(ApiError) // the original failure still surfaces
 
@@ -344,6 +459,27 @@ describe("LlamaApiClient models cache", () => {
     const models = await client.models()
     expect(models).toHaveLength(1)
     expect(modelsCalls).toBe(2)
+  })
+
+  it("keeps the previous good entry when a live refresh fails", async () => {
+    let fail = false
+    const { fetch, calls } = routeFetch((url) => {
+      if (url.endsWith("/v1/models")) {
+        return fail ? { status: 500, body: { error: "boom" } } : { body: LLAMA_MODELS }
+      }
+      return undefined
+    })
+    vi.stubGlobal("fetch", fetch)
+    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
+
+    await client.models()
+    fail = true
+    await expect(client.models({ live: true })).rejects.toThrow()
+    // The failed live probe must not evict the previous entry: the next
+    // unbound call is served from the memo, not refetched.
+    const models = await client.models()
+    expect(models).toHaveLength(1)
+    expect(calls.filter((call) => call.url.endsWith("/v1/models"))).toHaveLength(2)
   })
 })
 

@@ -1,19 +1,12 @@
-import type { ModelOverride } from "../types"
+import type { ModelOverride } from "../types.ts"
 
-/** The special override key applied when no model-specific key matches. */
+/** The least-specific override key, always merged as the base layer. */
 export const WILDCARD_OVERRIDE_KEY = "*"
 
 /**
- * Resolve the override for a model ID by LAYERING every matching key from
- * least to most specific: prefix keys (a model ID matches when it starts with
- * the key; longer keys are more specific) compose field by field — the more
- * specific key wins per field — with the `"*"` wildcard as the least-specific
- * base layer. Empty keys are ignored; `"*"` never prefix-matches.
- *
- * Layering (instead of single-key precedence) means a global prefix key can
- * never silently shadow a server-wide `"*"` default: their fields compose,
- * e.g. global `{qwen: {maxTokens}}` + server `{"*": {contextSize}}` yields
- * both fields for model `qwen3`.
+ * Layer every matching key least→most specific, field by field: prefix keys
+ * (longer = more specific) compose over the `"*"` base layer; `"*"` never
+ * prefix-matches, empty keys are ignored, matching is case-sensitive.
  */
 export function findOverrideForModel(
   overrides: Record<string, ModelOverride> | undefined,

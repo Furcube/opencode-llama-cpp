@@ -26,6 +26,28 @@ describe("mapWithConcurrency", () => {
     expect(await mapWithConcurrency([1, 2], 8, async (n) => n + 1)).toEqual([2, 3])
   })
 
+  it("skips undefined items without abandoning the remaining ones", async () => {
+    const seen: number[] = []
+    const items: Array<number | undefined> = [1, undefined, 3]
+    const result = await mapWithConcurrency(items, 2, async (n) => {
+      if (n === undefined) throw new Error("undefined item reached the mapper")
+      seen.push(n)
+      return n * 10
+    })
+    expect(seen).toEqual([1, 3])
+    expect(result).toHaveLength(3)
+    expect(result[0]).toBe(10)
+    expect(result[2]).toBe(30)
+  })
+
+  it("falls back to one worker for non-finite or fractional concurrency", async () => {
+    const seen: number[] = []
+    expect(await mapWithConcurrency([1, 2, 3], Number.NaN, async (n) => (seen.push(n), n * 2))).toEqual([2, 4, 6])
+    expect(seen).toEqual([1, 2, 3])
+    expect(await mapWithConcurrency([1, 2], Infinity, async (n) => n + 1)).toEqual([2, 3])
+    expect(await mapWithConcurrency([1, 2], 0, async (n) => n + 1)).toEqual([2, 3])
+  })
+
   it("propagates rejections (Promise.all semantics)", async () => {
     await expect(
       mapWithConcurrency([1, 2, 3], 2, async (n) => {

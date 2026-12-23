@@ -1,25 +1,16 @@
 import { Schema } from "effect"
-import type { Plugin } from "@opencode/plugin"
-import type { LifecycleDeps } from "./lifecycle"
-import { ensureLoaded, isManaged } from "./lifecycle"
-import { CancelledError } from "./servers/behavior"
+import { errorMessage } from "./api/client.ts"
+import { MODEL_PROBE_CONCURRENCY } from "./constants.ts"
+import { ensureLoaded, isManaged, type LifecycleDeps, type SetupContext } from "./lifecycle.ts"
+import { CancelledError } from "./servers/behavior.ts"
+import { mapWithConcurrency } from "./utils/concurrency.ts"
 
-/**
- * The `llama_models` tool: lets the agent list discovered models and drive
- * their lifecycle (load/unload). Replaces pi-llama-cpp's interactive
- * `/models` menu for agent-driven use; results are plain text so any model
- * can read them.
- */
-
-type SetupContext = Plugin.Context
+/** `llama_models` tool: list models and drive their lifecycle (replaces pi's `/models` menu); plain-text results. */
 
 /** Transform registration handle (not re-exported at the package root). */
 export type ToolRegistration = Awaited<ReturnType<SetupContext["tool"]["transform"]>>
 
 export const TOOL_NAME = "llama_models"
-
-/** Max concurrent live-status probes per `list` call (kinder to busy servers). */
-const STATUS_PROBE_CONCURRENCY = 8
 
 /** Register the tool; returns the transform registration for disposal. */
 export async function wireTool(ctx: SetupContext, deps: LifecycleDeps): Promise<ToolRegistration> {
@@ -40,9 +31,7 @@ export async function wireTool(ctx: SetupContext, deps: LifecycleDeps): Promise<
       }),
       output: Schema.Struct({ text: Schema.String }),
       execute: async (input, context) => {
-        // Reading context.signal opts into cooperative stop: a user interrupt
-        // aborts the signal and a long load stops waiting instead of running
-        // out the full timeout.
+        // Passing signal opts into cooperative stop: interrupt ends the wait, not the full timeout.
         const text = await executeAction(deps, input.action, input.model, context.signal)
         return { output: { text }, content: text }
       },
@@ -72,9 +61,7 @@ async function executeAction(
     const result = await ensureLoaded(deps, target.providerID, target.modelID, signal, { retry: true })
     if (result.loaded) return `Model ${target.modelID} is loaded on ${target.providerID}.`
     if (result.cancelled) {
-      // M4: distinguish the two cancel cases — an already-aborted signal
-      // started NOTHING, while a mid-wait abort leaves the shared load
-      // running for all other waiters.
+      // `started === false`: nothing was started; otherwise the shared load still runs for other waiters.
       if (result.started === false) {
         return `Loading ${target.modelID} was cancelled before it started — nothing is running.`
       }
@@ -88,11 +75,10 @@ async function executeAction(
   if (!behavior.supportsUnload) {
     return `Server mode '${behavior.mode}' (${target.providerID}) does not support unloading models.`
   }
-  // Report honestly what happened: unload short-circuits for models it did
-  // not touch, so check the state first instead of claiming success.
+  // unload() silently no-ops for untouched models, so check state first instead of claiming success.
   let current: string
   try {
-    current = await behavior.status(target.modelID)
+    current = await behavior.status(target.modelID, { signal })
   } catch {
     current = "unknown"
   }
@@ -103,19 +89,21 @@ async function executeAction(
     return `Model ${target.modelID} is in a failed state on ${target.providerID} and was not unloaded. Use action "load" to retry.`
   }
   if (current === "loading") {
-    // The status collapses "starting" and "stopping" into "loading"; the
-    // message must not assume which transition is in flight.
+    // "loading" collapses starting/stopping — don't assume which transition is in flight.
     return `Model ${target.modelID} is still transitioning (loading or unloading) on ${target.providerID}; it was not unloaded. Wait for the transition to finish, then retry.`
   }
   try {
     await behavior.unload(target.modelID, signal)
-    return `Model ${target.modelID} was unloaded from ${target.providerID}.`
+    // Re-check: pre-check can race a concurrent unload, and unload() may silently no-op.
+    const after = await behavior.status(target.modelID, { signal }).catch(() => "unknown" as const)
+    if (after === "unloaded") return `Model ${target.modelID} was unloaded from ${target.providerID}.`
+    return `Model ${target.modelID} is ${after} on ${target.providerID} after unload.`
   } catch (err) {
     if (err instanceof CancelledError) {
-      // A user-initiated cancel is not a failure (M4).
+      // A user-initiated cancel is not a failure.
       return `Unloading ${target.modelID} was cancelled.`
     }
-    return `Failed to unload ${target.modelID}: ${err instanceof Error ? err.message : String(err)}`
+    return `Failed to unload ${target.modelID}: ${errorMessage(err)}`
   }
 }
 
@@ -130,35 +118,24 @@ async function listModels(deps: LifecycleDeps, signal?: AbortSignal): Promise<st
     }
     lines.push(`${state.providerID} (${state.server.url}) — mode: ${state.mode}, health: ${state.health}`)
     const behavior = deps.manager.behaviorFor(state.providerID)
-    // Snapshot the inventory: poll() can replace state.models mid-probe, and
-    // re-reading it for display would shift indices against the statuses (D2).
+    // Snapshot: poll() can replace state.models mid-probe, shifting indices vs statuses.
     const models = state.models
-    // Status probes run with a bounded concurrency: one live /props probe per
-    // model, but never more than STATUS_PROBE_CONCURRENCY in flight. Servers
-    // that are not healthy skip probing (probes would only burn timeouts);
-    // an aborted call signal stops further probes.
-    const statuses: (string | undefined)[] = Array.from({ length: models.length })
-    if (state.health === "ok" && behavior) {
-      let nextIndex = 0
-      await Promise.all(
-        Array.from({ length: Math.min(STATUS_PROBE_CONCURRENCY, models.length) }, async () => {
-          for (;;) {
-            if (signal?.aborted) return
-            const index = nextIndex++
-            const def = models[index]
-            if (!def) return
+    // Bounded-concurrency live probes (skip unhealthy servers; abort stops further probes);
+    // `probed` is index-aligned with `models`.
+    const probed: (string | undefined)[] =
+      state.health === "ok" && behavior
+        ? await mapWithConcurrency(models, MODEL_PROBE_CONCURRENCY, async (def) => {
+            if (signal?.aborted) return undefined
             try {
-              statuses[index] = await behavior.status(def.id)
+              return await behavior.status(def.id, { signal })
             } catch {
               // Keep "unknown" for this model.
-              statuses[index] = "unknown"
+              return "unknown"
             }
-          }
-        }),
-      )
-    }
+          })
+        : []
     models.forEach((def, index) => {
-      const status = state.health === "ok" ? (statuses[index] ?? "unknown") : "unknown"
+      const status = state.health === "ok" ? (probed[index] ?? "unknown") : "unknown"
       lines.push(
         `  ${def.id} — status: ${status}, context: ${def.limit.context}, ` +
           `tools: ${def.capabilities.tools ? "yes" : "no"}, input: ${def.capabilities.input.join("+")}`,
@@ -169,14 +146,7 @@ async function listModels(deps: LifecycleDeps, signal?: AbortSignal): Promise<st
   return lines.join("\n")
 }
 
-/**
- * Resolve a model reference to its owning provider. Accepts
- * "provider-id/model-id" or a bare model id matched across servers. The
- * split is at the FIRST slash: provider IDs never contain "/" (slugify), so
- * it is the unambiguous provider boundary — this addresses model ids that
- * contain "/" (HF-style "org/model", llama-swap keys). A bare id that exists
- * on two servers resolves to the first in config order.
- */
+/** Resolve `"provider-id/model-id"` or a bare id (first server wins). Split at the first `/`: provider IDs never contain one, so model IDs may (HF-style). */
 function resolveTarget(deps: LifecycleDeps, ref: string): { providerID: string; modelID: string } | undefined {
   const states = deps.manager.state()
   const slash = ref.indexOf("/")

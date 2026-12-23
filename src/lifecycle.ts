@@ -1,46 +1,29 @@
 import type { Plugin } from "@opencode/plugin"
-import type { DiscoveryManager } from "./discovery"
-import type { PluginConfig } from "./types"
+import { errorMessage } from "./api/client.ts"
+import type { DiscoveryManager } from "./discovery.ts"
 
 /**
- * Auto-load lifecycle, porting pi-llama-cpp's `reactToModelSelect` and
- * `autoloadOnMessage`:
- *
- * - `session.model.selected` fires `ensureLoaded` when the picked model is
- *   managed by the plugin and the mode supports loading (fast path — the
- *   model is resident before the first message).
- * - the `model.request` session hook guarantees the same before a request is
- *   dispatched (covers persisted selections that never re-fired the event).
- *
- * Both paths share one deduplicated `ensureLoaded` per provider/model, so
- * concurrent triggers issue a single load.
+ * Auto-load (pi `reactToModelSelect`/`autoloadOnMessage`): selection fires
+ * `ensureLoaded` (fast path); the `model.request` hook waits before dispatch
+ * (failures logged, request proceeds). Both share one deduped load per provider/model.
  */
 
 export type SetupContext = Plugin.Context
 
 export interface LifecycleDeps {
   manager: DiscoveryManager
-  config: PluginConfig
+  /** Auto-load when a model is picked in the model selector. */
+  autoloadOnSelect: boolean
+  /** Ensure the model is loaded before dispatching a request. */
+  autoloadOnMessage: boolean
   log: (message: string) => void
-  /**
-   * In-flight load deduplication (key -> pending load). Instance-scoped so
-   * separate plugin instances never share load promises.
-   */
+  /** In-flight dedup (key → pending load); instance-scoped so instances never share promises. */
   inflight: Map<string, Promise<EnsureLoadedResult>>
-  /**
-   * Load failures within the cooldown window (key -> {at, error}) — see
-   * LOAD_FAILURE_COOLDOWN_MS.
-   */
+  /** Recent load failures (key → {at, error}); see `LOAD_FAILURE_COOLDOWN_MS`. */
   loadFailures: Map<string, { at: number; error: string }>
 }
 
-/**
- * After a load failure, AUTOMATIC retries (the pre-request hook and the
- * selection listener) are paused for this long per model, so a broken
- * backend does not stall every message for the full load timeout. The first
- * failure is logged; cooldown returns are not re-logged. Explicit callers
- * (the tool's load action) bypass the cooldown via `{ retry: true }`.
- */
+/** Automatic retries pause this long per model after a failure (broken backend must not stall every message); first failure logged only. Explicit callers bypass via `{ retry: true }`. */
 export const LOAD_FAILURE_COOLDOWN_MS = 30_000
 
 /** Model reference as carried by session events and request hooks. */
@@ -56,20 +39,11 @@ export interface EnsureLoadedResult {
   skipped?: string
   /** Load failure message, when the load was attempted and failed. */
   error?: string
-  /**
-   * True when the CALLER's wait was cancelled (the load itself keeps running
-   * in the background for all waiters — it cannot be cancelled server-side).
-   */
+  /** Caller's wait was cancelled; the load itself keeps running (cannot be cancelled server-side). */
   cancelled?: boolean
-  /**
-   * For cancelled results: whether a load was actually STARTED. `false` when
-   * the caller's signal was already aborted before anything began (nothing
-   * is running); `true` when the wait was cut short while the shared load
-   * keeps running for other waiters (M4).
-   */
+  /** For cancelled results: a load was started — `false` only when already aborted with none in flight. */
   started?: boolean
-  /** True when a retry was skipped because a recent load failure is within
-   * the cooldown window (see LOAD_FAILURE_COOLDOWN_MS). */
+  /** Retry skipped: recent failure within the cooldown window. */
   cooledDown?: boolean
 }
 
@@ -77,16 +51,10 @@ export interface EnsureLoadedResult {
 const CANCELLED = "Model loading was cancelled"
 
 /**
- * Ensure a managed model is loaded, waiting for in-flight loads. Never
- * throws: failures come back on the result.
- *
- * The shared load carries NO caller signal: once started, a llama.cpp load
- * runs to completion server-side (it cannot be cancelled) and every waiter
- * receives the same authoritative result. A caller's `signal` only ends that
- * caller's wait — other waiters (e.g. the pre-request hook) are unaffected.
- *
- * Automatic callers get a failure cooldown (see LOAD_FAILURE_COOLDOWN_MS);
- * explicit callers (the tool) pass `{ retry: true }` to always attempt.
+ * Ensure a managed model is loaded; never throws (failures on the result).
+ * The shared load carries NO caller signal — it runs to completion server-side
+ * and every waiter gets the same result; a signal only ends that caller's wait.
+ * Automatic callers get the failure cooldown; explicit callers pass `{ retry: true }`.
  */
 export async function ensureLoaded(
   deps: LifecycleDeps,
@@ -95,15 +63,12 @@ export async function ensureLoaded(
   signal?: AbortSignal,
   opts?: { retry?: boolean },
 ): Promise<EnsureLoadedResult> {
-  // An already-interrupted caller must not start a load at all — and none is
-  // running for it (M4: `started: false` distinguishes this from a wait cut
-  // short mid-load).
-  if (signal?.aborted) return { loaded: false, error: CANCELLED, cancelled: true, started: false }
   const key = `${providerID}/${modelID}`
-  // Cooldown for automatic paths: return the recent failure as-is instead of
-  // re-attempting (the hook fires per message; a broken backend would
-  // otherwise stall every message for the full load timeout).
-  if (!opts?.retry) {
+  // Already-aborted caller starts nothing, but `started` must reflect an in-flight load from another waiter.
+  if (signal?.aborted) return { loaded: false, error: CANCELLED, cancelled: true, started: deps.inflight.has(key) }
+  let pending = deps.inflight.get(key)
+  // Automatic-path cooldown: return the recent failure instead of re-attempting; an in-flight load is waited for instead.
+  if (!pending && !opts?.retry) {
     const failure = deps.loadFailures.get(key)
     if (failure) {
       if (Date.now() - failure.at < LOAD_FAILURE_COOLDOWN_MS) {
@@ -112,12 +77,10 @@ export async function ensureLoaded(
       deps.loadFailures.delete(key)
     }
   }
-  let pending = deps.inflight.get(key)
   if (!pending) {
     const run = ensureLoadedOnce(deps, providerID, modelID)
       .then((result) => {
-        // Record/clear the failure memory for the cooldown (shared by all
-        // waiters of this run — recorded exactly once).
+        // Record/clear failure memory once for all waiters of this run.
         if (result.error) deps.loadFailures.set(key, { at: Date.now(), error: result.error })
         else deps.loadFailures.delete(key)
         return result
@@ -134,10 +97,7 @@ export async function ensureLoaded(
 function waitForOrAbort(run: Promise<EnsureLoadedResult>, signal: AbortSignal): Promise<EnsureLoadedResult> {
   return new Promise<EnsureLoadedResult>((resolve, reject) => {
     const onAbort = () => resolve({ loaded: false, error: CANCELLED, cancelled: true })
-    // TOCTOU note: if the signal aborts between the caller's earlier
-    // `signal?.aborted` check and this addEventListener, the abort is missed
-    // here and the caller waits for the load instead of getting "cancelled"
-    // — harmless (the wait still ends with the authoritative result).
+    // Same tick as the `signal?.aborted` check in ensureLoaded, so no abort can interleave.
     signal.addEventListener("abort", onAbort, { once: true })
     const cleanup = () => signal.removeEventListener("abort", onAbort)
     run.then(
@@ -146,9 +106,7 @@ function waitForOrAbort(run: Promise<EnsureLoadedResult>, signal: AbortSignal): 
         resolve(result)
       },
       (err) => {
-        // Defensive: ensureLoadedOnce never rejects (failures come back on
-        // the result), but a future change must not strand this promise.
-        cleanup()
+        cleanup() // defensive: ensureLoadedOnce never rejects, but don't strand this promise
         reject(err)
       },
     )
@@ -156,24 +114,21 @@ function waitForOrAbort(run: Promise<EnsureLoadedResult>, signal: AbortSignal): 
 }
 
 async function ensureLoadedOnce(deps: LifecycleDeps, providerID: string, modelID: string): Promise<EnsureLoadedResult> {
-  const behavior = deps.manager.behaviorFor(providerID)
-  if (!behavior) return { loaded: false, skipped: `provider ${providerID} is not managed` }
-  if (!behavior.supportsLoad) return { loaded: false, skipped: `server mode ${behavior.mode} does not support loading` }
   try {
+    const behavior = deps.manager.behaviorFor(providerID)
+    if (!behavior) return { loaded: false, skipped: `provider ${providerID} is not managed` }
+    if (!behavior.supportsLoad)
+      return { loaded: false, skipped: `server mode ${behavior.mode} does not support loading` }
     const status = await behavior.status(modelID)
     if (status === "loaded" || status === "sleeping") return { loaded: true }
-    // "unmanaged" means the plugin cannot load this model at all (llama-swap
-    // peer): reporting success here would claim a load the plugin never
-    // performed (and cannot perform).
+    // "unmanaged" (llama-swap peer): never claim a load the plugin cannot perform.
     if (status === "unmanaged") {
       return { loaded: false, skipped: "it is an unmanaged model (llama-swap peer) — the plugin does not load it" }
     }
-    // No caller signal here by design: the shared load runs to completion
-    // for all waiters (see ensureLoaded).
-    await behavior.load(modelID)
+    await behavior.load(modelID) // no caller signal: shared load runs to completion (see ensureLoaded)
     return { loaded: true }
   } catch (err) {
-    return { loaded: false, error: err instanceof Error ? err.message : String(err) }
+    return { loaded: false, error: errorMessage(err) }
   }
 }
 
@@ -182,12 +137,7 @@ export function isManaged(deps: LifecycleDeps, providerID: string): boolean {
   return deps.manager.stateFor(providerID) !== undefined
 }
 
-/**
- * Extract a model ref defensively from an object carrying `.model`
- * (`{model: {providerID, id}}`). Shared by the event and hook extractors —
- * both host events nest the model, but the selection event wraps it in
- * `data`.
- */
+/** Defensive `.model` extractor shared by event/hook extractors (selection event wraps it in `data`). */
 function modelRefFrom(source: unknown): ModelRefLike | undefined {
   const model = (source as { model?: unknown })?.model
   if (typeof model !== "object" || model === null) return undefined
@@ -207,15 +157,12 @@ export function modelRefFromRequest(event: unknown): ModelRefLike | undefined {
   return modelRefFrom(event)
 }
 
-/**
- * Wire auto-load into the session. Returns a cleanup that unsubscribes the
- * event listener and disposes the request hook.
- */
+/** Wire auto-load; returns cleanup (unsubscribe listener, dispose hook). */
 export async function wireLifecycle(ctx: SetupContext, deps: LifecycleDeps): Promise<() => Promise<void>> {
   const abort = new AbortController()
 
-  // Fast path: react to model selection (pi's reactToModelSelect).
-  if (deps.config.autoloadOnSelect) {
+  // Fast path: react to model selection.
+  if (deps.autoloadOnSelect) {
     void (async () => {
       try {
         for await (const event of ctx.event.subscribe({
@@ -224,42 +171,37 @@ export async function wireLifecycle(ctx: SetupContext, deps: LifecycleDeps): Pro
         })) {
           const model = modelRefFromEvent(event)
           if (!model || !isManaged(deps, model.providerID)) continue
-          // Fire-and-forget: a slow load (up to loadPollTimeoutMs) must not
-          // block subsequent selection events. ensureLoaded deduplicates
-          // concurrent loads, and the model.request hook guarantees
-          // request-time correctness regardless of this preload.
+          // Fire-and-forget: slow loads must not block later selections (hook waits at request time anyway).
           void ensureLoaded(deps, model.providerID, model.id).then((result) => {
-            // Log the first failure only; cooldown returns stay quiet.
+            // First failure only; cooldown returns stay quiet.
             if (result.error && !result.cooledDown)
               deps.log(`auto-load failed for ${model.providerID}/${model.id}: ${result.error}`)
           })
         }
       } catch (err) {
-        if (!abort.signal.aborted)
-          deps.log(`model-select listener stopped: ${err instanceof Error ? err.message : String(err)}`)
+        if (!abort.signal.aborted) deps.log(`model-select listener stopped: ${errorMessage(err)}`)
       }
     })()
   }
 
-  // Guarantee path: ensure loaded before a request is dispatched
-  // (pi's autoloadOnMessage). Covers selections restored from storage.
-  // If hook registration rejects, abort the selection subscription started
-  // above so it cannot leak for the life of the process (H2), then rethrow.
-  const registration = await ctx.session
-    .hook("model.request", async (event) => {
-      if (!deps.config.autoloadOnMessage) return
+  // Request-time path: wait before dispatch (failures logged, request proceeds); covers restored selections.
+  // If registration rejects, abort the selection subscription so it cannot leak.
+  let registration: Awaited<ReturnType<typeof ctx.session.hook>>
+  try {
+    registration = await ctx.session.hook("model.request", async (event) => {
+      if (!deps.autoloadOnMessage) return
       const model = modelRefFromRequest(event)
       if (!model || !isManaged(deps, model.providerID)) return
+      // Host event carries no AbortSignal, so no cancellation: a hanging load delays dispatch up to loadPollTimeoutMs.
       const result = await ensureLoaded(deps, model.providerID, model.id)
-      // Log the first failure only; cooldown returns stay quiet (the failure
-      // was already reported once).
+      // First failure only (cooldown returns already reported).
       if (result.error && !result.cooledDown)
         deps.log(`pre-request load failed for ${model.providerID}/${model.id}: ${result.error}`)
     })
-    .catch((err: unknown) => {
-      abort.abort()
-      throw err
-    })
+  } catch (err) {
+    abort.abort() // rejected promise or sync throw: don't leak the selection subscription
+    throw err
+  }
 
   return async () => {
     abort.abort()

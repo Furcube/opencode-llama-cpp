@@ -1,23 +1,11 @@
-import { ApiError, LlamaApiClient } from "../api/client"
-import type { ModelEntry, PropsResponse } from "../api/endpoints"
+import { ApiError, LlamaApiClient } from "../api/client.ts"
+import type { ModelEntry, PropsResponse } from "../api/endpoints.ts"
+import { coerceServerPositiveInt } from "../utils/numbers.ts"
 
+/** Server mode detection (pi `detectMode.ts` + health/auth pass). */
 /**
- * Server mode detection, ported from pi-llama-cpp's `src/utils/detectMode.ts`
- * plus the health/auth pass from its `Server` base class.
- */
-
-/**
- * - `llama-swap` — `/props` with `src: "llama-swap"`; lifecycle via
- *   `/upstream/{id}` and `/api/models/unload/{id}`.
- * - `router` — `/props` with `role: "router"`; full lifecycle via
- *   `POST /models/{load,unload}`.
- * - `legacy` — llama.cpp `/props` shape (`build_info` or `model_path`) with
- *   `max_model_len` on the first model (multi-model `--models-preset` style);
- *   load only, unload is a no-op.
- * - `single` — llama.cpp `/props` shape without `max_model_len`; load only,
- *   unload is a no-op.
- * - `generic` — anything else (foreign OpenAI-compatible servers, proxies):
- *   lifecycle unknown, every model is unmanaged.
+ * `llama-swap` (`src`), `router` (`role`), `legacy`/`single` (llama.cpp shape,
+ * split by positive `max_model_len` on first model), else `generic` (unmanaged).
  */
 export type ServerMode = "llama-swap" | "router" | "legacy" | "single" | "generic"
 
@@ -31,63 +19,42 @@ export interface ProbeResult {
   props?: PropsResponse
   /** Empty when the models list could not be fetched. */
   models: ModelEntry[]
-  /**
-   * True when the `/v1/models` fetch failed (transient or persistent).
-   * Callers must not treat `models` as authoritative in that case — an empty
-   * list here means "fetch failed", not "server serves no models".
-   */
+  /** `/v1/models` fetch failed: empty `models` means "failed", not "no models". */
   modelsFailed: boolean
-  /**
-   * True when the `/props` fetch failed. Mode detection degrades to generic
-   * without props, so callers should retain the previous mode rather than
-   * flip a known server to generic on a transient props failure.
-   */
+  /** `/props` fetch failed: callers retain the previous mode instead of degrading to generic. */
   propsFailed: boolean
 }
 
-/**
- * Classify a server from already-fetched endpoint data — no extra round trips.
- * Detection order mirrors pi-llama-cpp exactly:
- * 1. `/props` `src: "llama-swap"` -> llama-swap
- * 2. `/props` `role: "router"` -> router
- * 3. `/props` with a llama.cpp shape (`build_info`, or the pre-`build_info`
- *    legacy shape carrying `model_path`):
- *    - `max_model_len` on the first model -> legacy
- *    - otherwise -> single
- * 4. Anything else (failed props fetch, unrecognized shape) -> generic
- */
+/** Classify from already-fetched data (pi order): `src: llama-swap` → `role: router` → llama.cpp shape (positive first-model `max_model_len` → legacy, else single) → generic. */
 export function detectMode(props: PropsResponse | undefined, models: readonly ModelEntry[]): ServerMode {
   if (props?.src === "llama-swap") return "llama-swap"
   if (props?.role === "router") return "router"
   if (props && ("build_info" in props || "model_path" in props)) {
+    // pi parity: only first model consulted; affects context chains only.
     const first = models[0]
-    if (first && "max_model_len" in first) return "legacy"
+    if (first && coerceServerPositiveInt(first.max_model_len) !== undefined) return "legacy"
     return "single"
   }
   return "generic"
 }
 
 /**
- * Probe a server in one pass with pi's auth policy:
- * - `/health` first; a failure short-circuits (unauthorized/unreachable/timeout).
- *   Exception: a 404 means the endpoint is absent (some builds/proxies do not
- *   expose `/health`) — probing continues and `/v1/models` + `/props` decide;
- *   a server whose models list works is not dropped for lacking a health route.
- * - `/v1/models` and `/props` are fetched together; a 401/403 on either marks
- *   the server unauthorized (some builds keep `/v1/models` open while guarding
- *   `/props`). A failed `/props` fetch is otherwise tolerated.
+ * One probe pass (pi auth policy): `/health` first — failure short-circuits,
+ * except 404 (no health route) and 503 (no model loaded), where `/v1/models`
+ * + `/props` decide (dropping such servers would deadlock autoload). Either
+ * content endpoint returning 401/403 marks unauthorized; other `/props`
+ * failures are tolerated.
  */
 export async function probeServer(client: LlamaApiClient): Promise<ProbeResult> {
   let health: ServerHealth
-  let healthRouteAbsent = false
+  let healthDeferred = false
   try {
     await client.health()
     health = "ok"
   } catch (err) {
-    if (err instanceof ApiError && err.kind === "http" && err.status === 404) {
-      // No /health endpoint — not an outage; continue and let the other
-      // endpoints speak for the server (health stays "ok" if they work).
-      healthRouteAbsent = true
+    if (err instanceof ApiError && err.kind === "http" && (err.status === 404 || err.status === 503)) {
+      // 404 (absent route) or 503 (no model loaded): not an outage; let other endpoints decide.
+      healthDeferred = true
       health = "ok"
     } else {
       health = healthFromError(err)
@@ -104,18 +71,17 @@ export async function probeServer(client: LlamaApiClient): Promise<ProbeResult> 
   }
 
   const models = modelsResult.status === "fulfilled" ? modelsResult.value : []
-  // An empty 2xx body resolves to undefined: the props did not answer
-  // usefully. Treat that as a props failure so mode retention applies —
-  // a proxy answering 200 + empty body must not flip a known mode to
-  // generic (L1).
+  // Empty/unusable props answers (incl. `{}` and `error` bodies) are props
+  // failures, so mode retention applies — a proxy's empty 200 must not flip a known mode to generic.
   const props = propsResult.status === "fulfilled" ? propsResult.value : undefined
   const modelsFailed = modelsResult.status === "rejected"
-  const propsFailed = propsResult.status === "rejected" || props === undefined
-  // M5: with no health route, the content endpoints are the ONLY signal —
-  // when both fail, "ok" would misreport a broken server (the tool listing
-  // would show health ok next to an empty/stale inventory). Downgrade so the
-  // failure window becomes visible (and recoverable) like any other outage.
-  const effectiveHealth = healthRouteAbsent && modelsFailed && propsFailed ? "unreachable" : health
+  const propsFailed =
+    propsResult.status === "rejected" ||
+    props === undefined ||
+    props.error !== undefined ||
+    Object.keys(props).length === 0
+  // Deferred health + both content endpoints failed: content is the only signal, so "ok" would misreport a broken server.
+  const effectiveHealth = healthDeferred && modelsFailed && propsFailed ? "unreachable" : health
   return {
     mode: detectMode(props, models),
     health: effectiveHealth,
@@ -131,9 +97,6 @@ function healthFromError(err: unknown): ServerHealth {
     if (err.kind === "unauthorized") return "unauthorized"
     if (err.kind === "timeout") return "timeout"
   }
-  // Pi-parity policy: any other /health failure (including a 500 from an
-  // otherwise reachable server) classifies as "unreachable" — the health
-  // route is the gate, so anything but a clean 200 blocks registration.
-  // A 404 is tolerated earlier in probeServer (endpoint absent).
+  // Pi parity: any other /health failure → "unreachable" (callers keep last-known-good). 404/503 and 2xx empty bodies are handled earlier.
   return "unreachable"
 }

@@ -10,14 +10,7 @@
  * fetch) — SANITY_URL is a TEST-NET-1 host (RFC 5737, guaranteed unroutable).
  */
 import { vi } from "vitest"
-import {
-  PROPS_LOADED,
-  PROPS_NOT_SERVED,
-  ROUTER_MODELS,
-  ROUTER_PROPS,
-  TEST_BASE_URL,
-  routeFetch,
-} from "../unit/fixtures"
+import { PROPS_LOADED, PROPS_NOT_SERVED, TEST_BASE_URL, routeFetch, routerStaticRoutes } from "../unit/fixtures"
 
 /** TEST-NET-1 URL the sanity mock intercepts (value is arbitrary). */
 export const SANITY_URL = TEST_BASE_URL
@@ -53,9 +46,8 @@ export function installSanityMockServer() {
       if (modelID) loaded.delete(modelID)
       return { body: { success: true } }
     }
-    if (url.endsWith("/health")) return { body: { status: "ok" } }
-    if (url.endsWith("/props")) return { body: ROUTER_PROPS }
-    if (url.endsWith("/v1/models")) return { body: ROUTER_MODELS }
+    const staticReply = routerStaticRoutes(url, method)
+    if (staticReply) return staticReply
     if (url.includes("/props?model=")) {
       const id = decodeURIComponent(new URL(url).searchParams.get("model") ?? "")
       return loaded.has(id) ? { body: PROPS_LOADED } : { status: 404, body: PROPS_NOT_SERVED }

@@ -150,12 +150,15 @@ describe("llama_models tool", () => {
       return undefined
     })
     vi.stubGlobal("fetch", fetch)
-    const config = parseConfig({
-      servers: [
-        { url: "http://192.0.2.10:18080", name: "alpha" },
-        { url: "http://192.0.2.11:18080", name: "beta" },
-      ],
-    }).config
+    const config = parseConfig(
+      {
+        servers: [
+          { url: "http://192.0.2.10:18080", name: "alpha" },
+          { url: "http://192.0.2.11:18080", name: "beta" },
+        ],
+      },
+      {},
+    ).config
     const { tool } = await setupTool(config)
     const result = await tool.execute({ action: "load", model: "shared-model" }, {})
     // First in config order (alpha) wins — and the load POST went to alpha.
@@ -250,7 +253,7 @@ describe("llama_models tool", () => {
         },
       }),
     }
-    const deps = makeDeps(manager as unknown as DiscoveryManager, parseConfig({}).config)
+    const deps = makeDeps(manager as unknown as DiscoveryManager, parseConfig({}, {}).config)
     const tool = await captureTool(deps)
     const result = await tool.execute({ action: "list" }, {})
     expect(result.output.text).toContain("status: unknown")
@@ -295,19 +298,24 @@ describe("llama_models tool", () => {
       health: "ok",
       models: [{ id: "m1", limit: { context: 1000, output: 100 }, capabilities: { tools: true, input: ["text"] } }],
     }
+    let statusCalls = 0
     const manager = {
       state: () => [state],
       stateFor: (id: string) => (id === "llama-cpp-test" ? state : undefined),
       behaviorFor: () => ({
         mode: "router",
         supportsUnload: true,
+        // Pre-check throws (treated as "unknown", unload proceeds); the
+        // post-unload re-check sees the model gone.
         status: async () => {
-          throw new Error("boom")
+          statusCalls++
+          if (statusCalls === 1) throw new Error("boom")
+          return "unloaded"
         },
         unload: async () => {},
       }),
     }
-    const deps = makeDeps(manager as unknown as DiscoveryManager, parseConfig({}).config)
+    const deps = makeDeps(manager as unknown as DiscoveryManager, parseConfig({}, {}).config)
     const tool = await captureTool(deps)
     const result = await tool.execute({ action: "unload", model: "llama-cpp-test/m1" }, {})
     expect(result.output.text).toContain("was unloaded")
@@ -345,7 +353,7 @@ describe("llama_models tool", () => {
     // (1) No servers in the manager state.
     const emptyManager = { state: () => [], behaviorFor: () => undefined }
     const noServersTool = await captureTool(
-      makeDeps(emptyManager as unknown as DiscoveryManager, parseConfig({}).config),
+      makeDeps(emptyManager as unknown as DiscoveryManager, parseConfig({}, {}).config),
     )
     const noServers = await noServersTool.execute({ action: "list" }, {})
     expect(noServers.output.text).toContain("No llama.cpp servers are configured")
@@ -440,6 +448,70 @@ describe("llama_models tool", () => {
     controller.abort()
     const result = await tool.execute({ action: "list" }, { signal: controller.signal })
     expect(result.output.text).toContain("cancelled")
+  })
+
+  it("passes the call signal to unload status probes", async () => {
+    vi.stubGlobal("fetch", routeFetch(() => undefined).fetch)
+    const state = {
+      providerID: "llama-cpp-test",
+      server: { url: TEST_BASE_URL },
+      mode: "router",
+      health: "ok",
+      models: [{ id: "m1", limit: { context: 1000, output: 100 }, capabilities: { tools: true, input: ["text"] } }],
+    }
+    const seenSignals: Array<AbortSignal | undefined> = []
+    const manager = {
+      state: () => [state],
+      stateFor: (id: string) => (id === "llama-cpp-test" ? state : undefined),
+      behaviorFor: () => ({
+        mode: "router",
+        supportsUnload: true,
+        status: async (_id: string, opts?: { signal?: AbortSignal }) => {
+          seenSignals.push(opts?.signal)
+          return seenSignals.length === 1 ? "loaded" : "unloaded"
+        },
+        unload: async () => {},
+      }),
+    }
+    const deps = makeDeps(manager as unknown as DiscoveryManager, parseConfig({}, {}).config)
+    const tool = await captureTool(deps)
+    const controller = new AbortController()
+    const result = await tool.execute({ action: "unload", model: "llama-cpp-test/m1" }, { signal: controller.signal })
+    expect(result.output.text).toContain("was unloaded")
+    expect(seenSignals).toEqual([controller.signal, controller.signal])
+  })
+
+  it("passes the call signal to list status probes and returns promptly on abort", async () => {
+    vi.stubGlobal("fetch", routeFetch(() => undefined).fetch)
+    const state = {
+      providerID: "llama-cpp-test",
+      server: { url: TEST_BASE_URL },
+      mode: "router",
+      health: "ok",
+      models: [{ id: "m1", limit: { context: 1000, output: 100 }, capabilities: { tools: true, input: ["text"] } }],
+    }
+    const manager = {
+      state: () => [state],
+      behaviorFor: () => ({
+        mode: "router",
+        // Hang until the probe's signal aborts, like a slow /props probe.
+        status: (_id: string, opts?: { signal?: AbortSignal }) =>
+          new Promise<never>((_resolve, reject) => {
+            if (opts?.signal?.aborted) reject(new Error("aborted"))
+            else opts?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true })
+          }),
+      }),
+    }
+    const deps = makeDeps(manager as unknown as DiscoveryManager, parseConfig({}, {}).config)
+    const tool = await captureTool(deps)
+    const controller = new AbortController()
+    const pending = tool.execute({ action: "list" }, { signal: controller.signal })
+    setTimeout(() => controller.abort(), 10)
+    // Without the signal the probe would hang indefinitely; the abort must
+    // end the listing promptly (probe catch keeps the model as "unknown").
+    const result = await pending
+    expect(result.output.text).toContain("m1")
+    expect(result.output.text).toContain("status: unknown")
   })
 
   it("rejects unload for modes without unload support", async () => {

@@ -1,39 +1,21 @@
 import { execSync } from "node:child_process"
 
 /**
- * Resolves secret-style values: `!command`, `$VAR`, `${VAR}`, and the
- * `$$`/`$!` escapes. Ported from pi-llama-cpp's `ShellResolver`
- * (src/utils/shellResolver.ts) as a pure function.
- *
- * Only WHOLE-value references are resolved (pi-llama-cpp parity): `"$TOKEN"`
- * resolves, but `"Bearer $TOKEN"` passes through literally — embed the scheme
- * in the resolved value or the env var itself instead of interpolating.
- *
- * Returns `undefined` when a value cannot be resolved (missing or empty env
- * var, failed or empty command output); callers decide what to do with that.
+ * Secret values: `!command`, `$VAR`, `${VAR}`, `$$`/`$!` escapes (pi parity).
+ * Only WHOLE-value references resolve — `"Bearer $TOKEN"` passes through
+ * literally. Unresolvable (missing/empty env, failed/empty command) → `undefined`.
  */
 export function resolveSecret(raw: string, env?: Record<string, string | undefined>): string | undefined {
   if (!raw) return undefined
 
-  // `!command` — run it and use trimmed stdout.
   if (raw.startsWith("!")) return resolveShellCommand(raw)
-
-  // `$$` -> literal `$`, `$!` -> literal `!`, followed by the rest of the string.
   if (raw.startsWith("$$") || raw.startsWith("$!")) return raw.charAt(1) + raw.slice(2)
-
-  // Plain values pass through untouched.
   if (!raw.startsWith("$")) return raw
 
   return resolveEnvRef(raw, env)
 }
 
-/**
- * Executes a shell command and returns its trimmed stdout; undefined on failure or empty output.
- *
- * Runs SYNCHRONOUSLY (execSync, 10 s cap) during plugin setup — N `!command`
- * secrets can add up to 10N seconds of startup time. Kept at pi-llama-cpp's
- * timeout for parity; commands come from the user's own config.
- */
+/** Trimmed stdout of a shell command, or `undefined` on failure/empty output. Synchronous (10 s cap, pi parity); N secrets can add 10N s to startup. */
 function resolveShellCommand(command: string): string | undefined {
   try {
     return (
@@ -47,14 +29,12 @@ function resolveShellCommand(command: string): string | undefined {
   }
 }
 
-/** Resolves `$VAR` or `${VAR}` against `env` first, then `process.env`. */
+/** Resolves `$VAR` or `${VAR}` against the injected `env`, or `process.env` when no map is injected. */
 function resolveEnvRef(key: string, env?: Record<string, string | undefined>): string | undefined {
   const match = key.match(/^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/) ?? key.match(/^\$([A-Za-z_][A-Za-z0-9_]*)$/)
   const varName = match?.[1]
   if (!varName) return undefined
-  // A key PRESENT in the injected map is authoritative — even when empty (an
-  // empty value means "unresolvable", never a silent empty secret). Only a
-  // MISSING key falls through to process.env.
-  const value = env && varName in env ? env[varName] : process.env[varName]
-  return value !== undefined && value.trim().length > 0 ? value : undefined
+  // Injected map is authoritative (even `{}`); only an omitted map uses process.env.
+  const value = env === undefined ? process.env[varName] : env[varName]
+  return value !== undefined && value.trim().length > 0 ? value.trim() : undefined
 }

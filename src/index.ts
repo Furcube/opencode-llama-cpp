@@ -1,34 +1,38 @@
 import { Plugin } from "@opencode/plugin"
-import { parseConfig } from "./config"
-import { DiscoveryManager, applyState } from "./discovery"
-import { wireLifecycle, type EnsureLoadedResult, type LifecycleDeps } from "./lifecycle"
-import { wireTool } from "./tool"
+import { parseConfig } from "./config.ts"
+import { wireCommands, type CommandRegistration } from "./commands.ts"
+import { DiscoveryManager, applyState } from "./discovery.ts"
+import { wireLifecycle, type EnsureLoadedResult, type LifecycleDeps } from "./lifecycle.ts"
+import { wireTool, type ToolRegistration } from "./tool.ts"
+import { teardownAll } from "./utils/teardown.ts"
 
 const PREFIX = "[opencode-llama-cpp]"
 
-/**
- * Best-effort teardown: every step runs; rejections are logged, never
- * surfaced — a failed cleanup must not abort teardown or become an unhandled
- * rejection (D3). Shared by the normal cleanup and the wiring-failure
- * rollback so the two cannot drift.
- */
-async function teardownAll(steps: readonly Promise<unknown>[]): Promise<void> {
-  const results = await Promise.allSettled(steps)
-  for (const result of results) {
-    if (result.status === "rejected") {
-      console.warn(`${PREFIX} cleanup step failed: ${String(result.reason)}`)
-    }
-  }
+/** Provider transform registration handle. */
+type ProviderRegistration = Awaited<ReturnType<Plugin.Context["provider"]["transform"]>>
+
+/** Log a teardown step failure (shared teardown logs, never surfaces). */
+const logTeardownFailure = (reason: unknown) => console.warn(`${PREFIX} cleanup step failed: ${String(reason)}`)
+
+/** Tear down every registration that was wired, running the steps concurrently. */
+async function teardownRegistrations(registrations: {
+  cleanupLifecycle: (() => Promise<void>) | undefined
+  providerRegistration: ProviderRegistration | undefined
+  toolRegistration: ToolRegistration | undefined
+  commandRegistration: CommandRegistration | undefined
+}): Promise<void> {
+  await teardownAll(
+    [
+      () => registrations.cleanupLifecycle?.() ?? Promise.resolve(),
+      () => registrations.providerRegistration?.dispose() ?? Promise.resolve(),
+      () => registrations.toolRegistration?.dispose() ?? Promise.resolve(),
+      () => registrations.commandRegistration?.dispose() ?? Promise.resolve(),
+    ],
+    logTeardownFailure,
+  )
 }
 
-/**
- * opencode-plugin-llama-cpp — llama.cpp integration for OpenCode.
- *
- * Discovers models on configured llama.cpp-family servers, registers one
- * OpenAI-compatible provider per server, keeps the inventory current by
- * polling, auto-loads models on selection and before requests, and exposes
- * the `llama_models` tool for agent-driven lifecycle management.
- */
+/** llama.cpp for OpenCode: discover models, register one provider per server, poll, auto-load, expose `llama_models`. */
 export default Plugin.define({
   id: "opencode-plugin-llama-cpp",
   async setup(ctx) {
@@ -45,55 +49,56 @@ export default Plugin.define({
 
     const manager = new DiscoveryManager(config.servers, config, {
       log: (message) => console.warn(`${PREFIX} ${message}`),
-      onChange: () => {
-        // A rejecting reload must not become an unhandled rejection; the next
-        // poll pass re-reports any outstanding change.
-        ctx.provider.reload().catch((err: unknown) => {
-          console.warn(`${PREFIX} provider reload failed: ${err instanceof Error ? err.message : String(err)}`)
-        })
-      },
+      // poll() keeps a rejected reload pending for the next pass (see poll()).
+      onChange: () => ctx.provider.reload(),
     })
 
-    // The transform editor is synchronous, so the first discovery pass runs
-    // before the transform is registered (per the plugin API README). This
-    // blocks setup against hanging endpoints: per-model resolution runs
-    // concurrently (bounded pool), so the worst case scales with server
-    // count and model count / pool size — not model count. Connection-
-    // refused fails fast. Deliberate: the host activates with a complete
-    // inventory instead of an empty one that fills in later.
+    // First pass before registering (transform editor is synchronous).
+    // Deliberate: blocks setup for a complete inventory, not an empty one.
     await manager.discoverAll()
 
-    const providerRegistration = await ctx.provider.transform((editor) => {
-      for (const state of manager.state()) applyState(editor, state)
-    })
-
-    // Hoisted so a mid-wiring failure can tear down what already succeeded
-    // (H1): a failed setup must never stay half-active.
+    // Hoisted so mid-wiring failure can tear down what succeeded — never half-active.
+    let providerRegistration: ProviderRegistration | undefined
     let cleanupLifecycle: (() => Promise<void>) | undefined
+    let toolRegistration: ToolRegistration | undefined
+    let commandRegistration: CommandRegistration | undefined
     try {
+      providerRegistration = await ctx.provider.transform((editor) => {
+        for (const state of manager.state()) applyState(editor, state)
+      })
       const deps: LifecycleDeps = {
         manager,
-        config,
+        autoloadOnSelect: config.autoloadOnSelect,
+        autoloadOnMessage: config.autoloadOnMessage,
         log: (message) => console.warn(`${PREFIX} ${message}`),
         inflight: new Map<string, Promise<EnsureLoadedResult>>(),
         loadFailures: new Map<string, { at: number; error: string }>(),
       }
       const cleanup = await wireLifecycle(ctx, deps)
       cleanupLifecycle = cleanup
-      const toolRegistration = await wireTool(ctx, deps)
+      toolRegistration = await wireTool(ctx, deps)
+      commandRegistration = await wireCommands(ctx, deps)
 
       manager.start(config.pollIntervalMs)
 
       return async () => {
         manager.stop()
-        await teardownAll([cleanup(), providerRegistration.dispose(), toolRegistration.dispose()])
+        await teardownRegistrations({
+          cleanupLifecycle: cleanup,
+          providerRegistration,
+          toolRegistration,
+          commandRegistration,
+        })
       }
     } catch (err) {
-      // Wiring failed partway through: tear down everything that was
-      // registered (lifecycle wiring, provider transform) so nothing leaks,
-      // then surface the error.
+      // Wiring failed partway: tear down everything registered, then surface the error.
       manager.stop()
-      await teardownAll([cleanupLifecycle?.() ?? Promise.resolve(), providerRegistration.dispose()])
+      await teardownRegistrations({
+        cleanupLifecycle,
+        providerRegistration,
+        toolRegistration,
+        commandRegistration,
+      })
       throw err
     }
   },

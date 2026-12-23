@@ -1,40 +1,47 @@
 import type { Model } from "@opencode/schema/model"
 import type { Provider } from "@opencode/schema/provider"
-import { LlamaApiClient } from "./api/client"
-import type { ModelEntry } from "./api/endpoints"
-import { effortVariants, nonReasoningBody } from "./reasoning"
-import { behaviorFor, isEmbeddingModel, type BehaviorOptions, type ServerBehavior } from "./servers/behavior"
-import { probeServer, type ServerHealth, type ServerMode } from "./servers/detect"
-import { mapWithConcurrency } from "./utils/concurrency"
-import { coercePositiveInt } from "./utils/numbers"
-import { findOverrideForModel } from "./utils/overrides"
-import { normalizeServerUrl } from "./utils/urls"
-import type { ModelOverride, PluginConfig, ServerConfig } from "./types"
+import { errorMessage, LlamaApiClient } from "./api/client.ts"
+import { MODEL_PROBE_CONCURRENCY } from "./constants.ts"
+import type { ModelEntry } from "./api/endpoints.ts"
+import { effortVariants, nonReasoningBody } from "./reasoning.ts"
+import {
+  behaviorFor,
+  isEmbeddingModel,
+  type BehaviorOptions,
+  type ModelStatus,
+  type ServerBehavior,
+} from "./servers/behavior.ts"
+import { probeServer, type ServerHealth, type ServerMode } from "./servers/detect.ts"
+import { mapWithConcurrency } from "./utils/concurrency.ts"
+import { coerceServerPositiveInt } from "./utils/numbers.ts"
+import { findOverrideForModel } from "./utils/overrides.ts"
+import { normalizeServerUrl } from "./utils/urls.ts"
+import { uniqueId } from "./utils/unique-id.ts"
+import type { ModelOverride, PluginConfig, ServerConfig } from "./types.ts"
 
-/**
- * OpenCode brands its ID strings (`Provider.ID`, `Model.ID`). The plugin host
- * does not decode these at runtime, so plain strings are cast at the
- * construction boundary — the values are exactly what `ID.make()` produces.
- */
+/** Host does not decode branded IDs at runtime; cast plain strings at construction (exactly `ID.make()` values). */
 type ProviderID = Provider.ID
 type ModelID = Model.ID
 const asProviderID = (value: string) => value as ProviderID
 const asModelID = (value: string) => value as ModelID
 
-/**
- * Discovery layer: turns configured servers into OpenCode provider
- * definitions, following the pattern of opencode's built-in local provider
- * plugins (`packages/core/src/plugin/provider/local.ts`):
- *
- * - probe + per-mode resolvers build the model inventory,
- * - the inventory is hash-diffed and only changed states trigger a reload,
- * - the last-known-good inventory survives transient outages,
- * - every server is discovered independently (one slow host cannot block
- *   the others).
- */
+/** Discovery (after local.ts): probe + per-mode resolvers build the inventory; hash-diffed reloads; last-known-good survives outages; servers are independent. */
 
 export type ProviderInfoInput = Provider.Info
 export type ModelInfoInput = Model.Info
+
+/** Plugin-side per-model extras (field provenance, load status, output cap); excluded from the inventory hash so source-only changes don't reload. */
+export interface ModelExtra {
+  status: ModelStatus
+  contextSource: string
+  toolsSource: string
+  inputSource: string
+  reasoning: boolean
+  reasoningSource: string
+  levelsSource: string
+  outputCapSource: "override.maxTokens" | "config.maxOutputTokens"
+  nameOverride: boolean
+}
 
 /** Mutable discovery state for one server. */
 export interface ServerState {
@@ -44,6 +51,10 @@ export interface ServerState {
   mode: ServerMode
   /** Last-known-good model definitions. */
   models: ModelInfoInput[]
+  /** Plugin-side extras for `models`, keyed by model id. */
+  extra: Record<string, ModelExtra>
+  /** When the last successful discovery pass refreshed this server. */
+  refreshedAt: number | undefined
   providerInfo: ProviderInfoInput
   hash: string
   /** True between a failure and the next success (drives log-once). */
@@ -66,8 +77,7 @@ export function providerIdFor(name: string): string {
 
 /** OpenAI-compatible base URL for a server (always carries `/v1`). */
 export function baseURLFor(url: string): string {
-  // Shared normalizer (R-7): the provider base URL and the HTTP client's
-  // base URL must never drift — `http://h//v1` used to yield `http://h///v1`.
+  // Shared normalizer so provider/client base URLs never drift (`http://h//v1` → `http://h/v1`).
   return `${normalizeServerUrl(url)}/v1`
 }
 
@@ -98,14 +108,17 @@ export function behaviorOptions(config: PluginConfig, overrides?: Record<string,
   }
 }
 
-/**
- * Effective overrides for a server: global overrides with the server's own
- * overrides layered on top. Layering is FIELD-level for the same model key:
- * the server wins per field, and fields the server did not set keep the
- * global value (so a global `contextSize` + per-server `maxTokens` on the
- * same key compose). Distinct keys both apply; longest prefix matching per
- * model happens later, in the resolvers.
- */
+/** Behavior for one server state, built from the given mode and merged overrides. */
+function behaviorForState(
+  state: ServerState,
+  config: PluginConfig,
+  client: LlamaApiClient,
+  mode: ServerMode = state.mode,
+): ServerBehavior {
+  return behaviorFor(mode, client, behaviorOptions(config, mergedOverrides(config, state.server)))
+}
+
+/** Global overrides layered field-by-field under the server's own (server wins per field, unset fields keep global). Prefix matching happens later. */
 export function mergedOverrides(config: PluginConfig, server: ServerConfig): Record<string, ModelOverride> {
   if (Object.keys(server.overrides).length === 0) return config.overrides
   const merged: Record<string, ModelOverride> = { ...config.overrides }
@@ -115,91 +128,109 @@ export function mergedOverrides(config: PluginConfig, server: ServerConfig): Rec
   return merged
 }
 
-/**
- * Build model definitions from a models-list probe using the per-mode
- * behavior resolvers. Embedding models are skipped (sessions only serve
- * chat models); the user filter applies; results honor sortBy.
- *
- * Per-model resolution runs CONCURRENTLY with bounded concurrency (M1): a
- * slow server with N models would otherwise block setup for ~N × the
- * request timeout. The per-model resolver batch itself stays parallel
- * (Promise.all) — models are independent.
- */
+/** Build model definitions via per-mode resolvers; skip embeddings, apply filter/sortBy. Resolution is bounded-concurrent (not ~N × request timeout). */
 export async function buildModels(
   providerID: string,
   entries: readonly ModelEntry[],
   behavior: ServerBehavior,
   config: PluginConfig,
-  overrides?: Record<string, ModelOverride>,
-): Promise<ModelInfoInput[]> {
-  const effective = overrides ?? config.overrides
+  overrides: Record<string, ModelOverride>,
+): Promise<{ models: ModelInfoInput[]; extra: Record<string, ModelExtra> }> {
   const filter = config.filter.map((entry) => entry.toLowerCase())
+  // Dedupe synchronously, before async resolution (concurrent check/add would race);
+  // first *eligible* entry wins — embedding/filter checks run first.
+  const seen = new Set<string>()
+  const deduped: ModelEntry[] = []
+  for (const entry of entries) {
+    if (isEmbeddingModel(entry)) continue
+    if (filter.length > 0 && !filter.some((needle) => entry.id.toLowerCase().includes(needle))) continue
+    if (seen.has(entry.id)) continue
+    seen.add(entry.id)
+    deduped.push(entry)
+  }
   const resolved = await mapWithConcurrency(
-    entries,
-    DISCOVERY_CONCURRENCY,
-    async (entry): Promise<ModelInfoInput | undefined> => {
-      if (isEmbeddingModel(entry)) return undefined
-      if (filter.length > 0 && !filter.some((needle) => entry.id.toLowerCase().includes(needle))) return undefined
-      const [modalities, contextSize, tools, reasoningLevels, reasoning] = await Promise.all([
-        behavior.capabilities(entry.id),
-        behavior.contextSize(entry.id),
-        behavior.toolsSupported(entry.id),
-        behavior.reasoningLevels(entry.id),
-        behavior.supportsReasoning(entry.id),
-      ])
-      const override = findOverrideForModel(effective, entry.id)
-      const outputCap = override?.maxTokens ?? config.maxOutputTokens
-      return {
-        id: asModelID(entry.id),
-        modelID: asModelID(entry.id),
-        providerID: asProviderID(providerID),
-        name: override?.name ?? entry.id,
-        type: "chat",
-        capabilities: {
-          tools: tools ?? true,
-          input: modalities,
-          output: ["text"],
-        },
-        variants: effortVariants(reasoningLevels),
-        // Non-reasoning models get the thinking-disabled chat template kwargs;
-        // reasoning models expose their effort levels as variants instead.
-        // Generic (unknown-shape) servers get neither: the kwargs are
-        // llama.cpp-specific and reasoning defaults to false there anyway.
-        ...(reasoning || behavior.mode === "generic" ? {} : { body: nonReasoningBody() }),
-        limit: {
-          context: contextSize,
-          output: Math.max(1, Math.min(outputCap, contextSize)),
-        },
-        cost: [],
-        status: "active",
-        enabled: true,
-        time: { released: entry.created !== undefined ? toReleasedMs(entry.created) : 0 },
-        compatibility: { reasoningField: "reasoning_content" },
+    deduped,
+    MODEL_PROBE_CONCURRENCY,
+    async (entry): Promise<{ model: ModelInfoInput; extra: ModelExtra } | undefined> => {
+      try {
+        // One pass per model (provenance + live status); a failing model is skipped, not fatal to the pass.
+        const res = await behavior.resolveModel(entry.id)
+        const override = findOverrideForModel(overrides, entry.id)
+        const outputCap = override?.maxTokens ?? config.maxOutputTokens
+        return {
+          model: {
+            id: asModelID(entry.id),
+            modelID: asModelID(entry.id),
+            providerID: asProviderID(providerID),
+            name: override?.name ?? entry.id,
+            type: "chat",
+            capabilities: {
+              tools: res.tools.value ?? false,
+              input: res.capabilities.value,
+              output: ["text"],
+            },
+            variants: effortVariants(res.reasoningLevels.value),
+            // Non-reasoning: thinking-disabled kwargs; reasoning: effort variants. Generic gets neither (llama.cpp-specific kwargs, reasoning defaults false).
+            ...(res.reasoning.value || behavior.mode === "generic" ? {} : { body: nonReasoningBody() }),
+            limit: {
+              context: res.contextSize.value,
+              output: Math.max(1, Math.min(outputCap, res.contextSize.value)),
+            },
+            cost: [],
+            status: "active",
+            enabled: true,
+            time: { released: entry.created !== undefined ? toReleasedMs(entry.created) : 0 },
+            compatibility: { reasoningField: "reasoning_content" },
+          },
+          extra: {
+            status: res.status,
+            contextSource: res.contextSize.source,
+            toolsSource: res.tools.source,
+            inputSource: res.capabilities.source,
+            reasoning: res.reasoning.value,
+            reasoningSource: res.reasoning.source,
+            levelsSource: res.reasoningLevels.source,
+            outputCapSource: override?.maxTokens !== undefined ? "override.maxTokens" : "config.maxOutputTokens",
+            nameOverride: override?.name !== undefined,
+          },
+        }
+      } catch {
+        return undefined
       }
     },
   )
-  const models = resolved.filter((model): model is ModelInfoInput => model !== undefined)
-  // Explicit locale: model sort order must not depend on the host's locale (M5).
-  models.sort((a, b) => (config.sortBy === "desc" ? b.id.localeCompare(a.id, "en") : a.id.localeCompare(b.id, "en")))
-  return models
+  const kept = resolved.filter((r): r is { model: ModelInfoInput; extra: ModelExtra } => r !== undefined)
+  // Explicit locale: model sort order must not depend on the host's locale.
+  kept.sort((a, b) =>
+    config.sortBy === "desc" ? b.model.id.localeCompare(a.model.id, "en") : a.model.id.localeCompare(b.model.id, "en"),
+  )
+  const extra: Record<string, ModelExtra> = {}
+  for (const r of kept) extra[r.model.id] = r.extra
+  return { models: kept.map((r) => r.model), extra }
 }
 
-/**
- * Max concurrent per-model resolution batches during discovery. Same bound
- * as the tool's status probes: kind to busy servers, yet parallel enough
- * that setup time scales with server count, not model count (M1).
- */
-const DISCOVERY_CONCURRENCY = 8
-
-/** Inventory hash: anything but health (health has no UI surface). */
+/** Inventory hash: only reload-relevant fields (excludes health and `time.released`, which some servers stamp per request). */
 function hashOf(mode: ServerMode, models: readonly ModelInfoInput[]): string {
-  return JSON.stringify([mode, models])
+  return JSON.stringify([
+    mode,
+    models.map((m) => ({
+      id: m.id,
+      providerID: m.providerID,
+      name: m.name,
+      capabilities: m.capabilities,
+      limit: m.limit,
+      variants: m.variants,
+      body: m.body,
+      status: m.status,
+      enabled: m.enabled,
+    })),
+  ])
 }
 
 /** Model `created` values are seconds; guard against ms-reporting servers.
- * Malformed `created` (strings, non-positive) degrades to 0 (M2). */
+ * Malformed `created` (strings, non-positive) degrades to 0. */
 function toReleasedMs(created: number): number {
-  const normalized = coercePositiveInt(created)
+  const normalized = coerceServerPositiveInt(created)
   if (normalized === undefined) return 0
   return normalized > 1e12 ? normalized : normalized * 1000
 }
@@ -211,29 +242,24 @@ function emptyState(server: ServerConfig, providerID: string): ServerState {
     health: "unreachable",
     mode: "generic",
     models: [],
+    extra: {},
+    refreshedAt: undefined,
     providerInfo: buildProviderInfo(server, providerID),
     hash: "",
     failing: false,
   }
 }
 
-/**
- * Run one discovery pass for a server, updating `state` in place.
- * Returns true when the inventory (or mode) changed and a reload is due.
- * Never throws: failures keep the last-known-good inventory and are logged
- * once per outage, mirroring local.ts.
- */
+/** One discovery pass for a server, in place. True when inventory/mode changed. Never throws: failures keep last-known-good, logged once per outage. */
 export async function discoverInto(
   state: ServerState,
   config: PluginConfig,
   client: LlamaApiClient,
   log: (message: string) => void,
 ): Promise<boolean> {
-  // Never serve a stale inventory: every pass refetches the model list — but
-  // a FAILED fetch keeps the last-known-good inventory (see modelsFailed).
-  client.invalidateModelsCache()
-  // Log-once-per-outage gating shared by every failure path: only explicitly
-  // configured servers are reported (the default probe stays quiet).
+  // Every pass refetches (FAILED fetch keeps last-known-good, see modelsFailed).
+  client.invalidateCaches()
+  // Log-once-per-outage, explicit servers only (default probe stays quiet).
   const markFailing = (reason: string) => {
     if (state.failing) return
     state.failing = true
@@ -246,93 +272,72 @@ export async function discoverInto(
     const probe = await probeServer(client)
     state.health = probe.health
     if (probe.health !== "ok") {
-      // Unreachable/unauthorized: keep the last-known-good inventory and mode.
-      markFailing(`unhealthy (${probe.health})`)
+      markFailing(`unhealthy (${probe.health})`) // keep last-known-good inventory/mode
       return false
     }
     if (probe.modelsFailed) {
-      // A transient /v1/models failure yields an empty list that means
-      // "fetch failed", not "server serves no models". Emptying the
-      // inventory here would silently drop every model mid-session; keep
-      // last-known-good models and mode.
-      markFailing("model list fetch failed")
+      markFailing("model list fetch failed") // empty list means "fetch failed", not "no models"
       return false
     }
-    // Mode: trust detection only when /props answered. A transient props
-    // failure degrades detection to generic; flipping a known legacy/router
-    // server to generic would disable the lifecycle, drop model body
-    // overlays, and cause two extra provider reloads for one pass.
-    if (!probe.propsFailed) state.mode = probe.mode
+    // Trust detection only when /props answered; keep effective mode local until the build succeeds (a transient generic flip would disable lifecycle and orphan a new mode on the old inventory).
+    const effectiveMode: ServerMode = !probe.propsFailed ? probe.mode : state.mode
     const wasFailing = state.failing
     state.failing = false
     const overrides = mergedOverrides(config, state.server)
-    // Build the inventory with the RETAINED mode: during a props blip
-    // probe.mode degrades to generic, and behavior resolvers + the inventory
-    // hash keyed off it would degrade the model definitions (context chain,
-    // body overlays, variants) — causing exactly the reloads mode retention
-    // exists to prevent, and desyncing inventory from the lifecycle path
-    // (DiscoveryManager.behaviorFor uses state.mode).
-    const behavior = behaviorFor(state.mode, client, behaviorOptions(config, overrides))
-    const models = await buildModels(state.providerID, probe.models, behavior, config, overrides)
+    const behavior = behaviorForState(state, config, client, effectiveMode)
+    const { models, extra } = await buildModels(state.providerID, probe.models, behavior, config, overrides)
+    state.mode = effectiveMode
+    // Record extras/refresh even when the inventory is unchanged (hash check below).
+    state.extra = extra
+    state.refreshedAt = Date.now()
+    const reportRecovery = () => {
+      // Same gating as failures: recovery never appears without a preceding failure.
+      if (wasFailing && state.server.explicit) log(`server ${state.providerID} recovered`)
+    }
     const next = hashOf(state.mode, models)
     if (next === state.hash) {
-      // Mirror the failure-log gating: only explicitly configured servers are
-      // reported, so recovery never appears without a preceding failure.
-      if (wasFailing && state.server.explicit) log(`server ${state.providerID} recovered`)
+      reportRecovery()
       return false
     }
     state.models = models
     state.hash = next
-    if (wasFailing && state.server.explicit) log(`server ${state.providerID} recovered`)
+    reportRecovery()
     return true
   } catch (err) {
-    // Same explicit-gating as the other failure paths: the default probe
-    // stays quiet, and recovery logging never appears without a failure.
-    markFailing(`discovery failed: ${err instanceof Error ? err.message : String(err)}`)
+    markFailing(`discovery failed: ${errorMessage(err)}`) // same explicit-only gating
     return false
   }
 }
 
 export interface DiscoveryManagerOptions {
-  /** Called once per failure window and on recovery. */
+  /** Discovery failures are logged once per failure window and on recovery;
+   * `poll()` also logs provider-reload (`onChange`) failures. */
   log?: (message: string) => void
-  /** Called after a poll pass that changed the inventory. */
-  onChange?: () => void
+  /** Called after a poll pass that changed the inventory. May be async; a
+   * rejection leaves the reload pending for the next pass to retry. */
+  onChange?: () => void | Promise<void>
 }
 
-/**
- * Owns the per-server discovery state and the polling loop.
- *
- * Usage (plugin setup):
- * 1. `await manager.discoverAll()` — first pass before the transform is registered.
- * 2. register `ctx.provider.transform` applying `manager.state()`.
- * 3. `manager.start(pollIntervalMs)` — subsequent passes fire `onChange`.
- */
+/** Per-server discovery state + polling loop: `discoverAll()` → register transform → `start()`. */
 export class DiscoveryManager {
+  private readonly config: PluginConfig
   private readonly states = new Map<string, ServerState>()
   private readonly clients = new Map<string, LlamaApiClient>()
   private readonly options: DiscoveryManagerOptions
   private timer: ReturnType<typeof setInterval> | undefined
-  private polling = false
+  private passPromise: Promise<boolean> | undefined
+  private pollPromise: Promise<boolean> | undefined
+  private reloadPending = false
   private stopped = false
 
-  constructor(
-    private readonly servers: readonly ServerConfig[],
-    private readonly config: PluginConfig,
-    options: DiscoveryManagerOptions = {},
-  ) {
+  constructor(servers: readonly ServerConfig[], config: PluginConfig, options: DiscoveryManagerOptions = {}) {
+    this.config = config
     this.options = options
     const usedIDs = new Set<string>()
-    for (const server of this.servers) {
-      // Config de-duplicates names, but guard anyway: provider IDs must be unique.
-      let providerID = providerIdFor(server.name)
-      for (let suffix = 2; usedIDs.has(providerID); suffix++) providerID = `${providerIdFor(server.name)}-${suffix}`
-      usedIDs.add(providerID)
-      // emptyState already builds the providerInfo record.
+    for (const server of servers) {
+      const providerID = uniqueId(providerIdFor(server.name), usedIDs) // unique even if config names repeat
       const state = emptyState(server, providerID)
-      // Keyed by providerID (unique by construction above) — never by URL,
-      // which config-level dedup makes unique only per source path.
-      this.states.set(providerID, state)
+      this.states.set(providerID, state) // keyed by providerID (unique), never URL
       this.clients.set(
         providerID,
         new LlamaApiClient(server.url, {
@@ -351,7 +356,7 @@ export class DiscoveryManager {
 
   /** State for one provider ID, when the plugin manages it. */
   stateFor(providerID: string): ServerState | undefined {
-    return this.state().find((state) => state.providerID === providerID)
+    return this.states.get(providerID)
   }
 
   /**
@@ -360,40 +365,58 @@ export class DiscoveryManager {
    */
   behaviorFor(providerID: string): ServerBehavior | undefined {
     const state = this.stateFor(providerID)
-    if (!state) return undefined
-    const client = this.clients.get(providerID)
-    if (!client) return undefined
-    return behaviorFor(state.mode, client, behaviorOptions(this.config, mergedOverrides(this.config, state.server)))
+    const client = state && this.clients.get(providerID)
+    if (!state || !client) return undefined
+    return behaviorForState(state, this.config, client)
   }
 
   /** Initial discovery pass; safe to call before registering transforms. */
   async discoverAll(): Promise<readonly ServerState[]> {
-    await Promise.all(this.state().map((state) => this.discover(state)))
+    await this.runPass()
     return this.state()
   }
 
-  /** One polling pass. Returns true when any inventory changed. */
-  async poll(): Promise<boolean> {
-    if (this.polling) return false
-    this.polling = true
-    try {
-      const results = await Promise.all(this.state().map((state) => this.discover(state)))
-      const changed = results.some(Boolean)
-      if (changed && !this.stopped) {
-        // A throwing onChange must not reject the pass (and thus the floating
-        // interval promise); the next pass simply re-reports the change. The
-        // stopped guard closes the stop()-during-in-flight-poll window: a
-        // teardown must not trigger a provider reload.
-        try {
-          this.options.onChange?.()
-        } catch {
-          // Swallowed by design — discovery state is already updated.
-        }
+  /** One discovery pass over all servers, coalesced while in flight. */
+  private runPass(): Promise<boolean> {
+    if (this.passPromise) return this.passPromise
+    this.passPromise = (async () => {
+      try {
+        const results = await Promise.all(this.state().map((state) => this.discover(state)))
+        return results.some(Boolean)
+      } finally {
+        this.passPromise = undefined
       }
-      return changed
-    } finally {
-      this.polling = false
-    }
+    })()
+    return this.passPromise
+  }
+
+  /** One polling pass (true when any inventory changed). Coalesced: concurrent callers share one promise, so `onChange` fires once. */
+  poll(): Promise<boolean> {
+    if (this.pollPromise) return this.pollPromise
+    this.pollPromise = (async () => {
+      try {
+        const changed = await this.runPass()
+        if (changed || this.reloadPending) {
+          if (this.stopped) {
+            // stop() during an in-flight poll: don't reload; keep pending (hash already updated, so it would otherwise never re-report) for a later start().
+            this.reloadPending = true
+          } else {
+            // Failed onChange stays pending: hash already updated, so the change would otherwise never re-report.
+            try {
+              await this.options.onChange?.()
+              this.reloadPending = false
+            } catch (err) {
+              this.reloadPending = true
+              this.options.log?.(`provider reload failed: ${errorMessage(err)}`)
+            }
+          }
+        }
+        return changed
+      } finally {
+        this.pollPromise = undefined
+      }
+    })()
+    return this.pollPromise
   }
 
   /** Start the polling loop; an already-running loop is replaced. */
@@ -401,9 +424,7 @@ export class DiscoveryManager {
     this.stop()
     this.stopped = false
     this.timer = setInterval(() => {
-      // poll() guards its own bodies; the catch keeps a stray throw from
-      // becoming an unhandled rejection in the interval callback.
-      void this.poll().catch(() => {})
+      void this.poll().catch(() => {}) // stray throws must not become unhandled rejections
     }, intervalMs)
     // Never keep the process alive just for discovery.
     ;(this.timer as { unref?: () => void }).unref?.()
@@ -428,15 +449,12 @@ export class DiscoveryManager {
  * body can be shared and unit-tested without importing host internals.
  */
 export interface ProviderEditorLike {
+  /** The host returns a `ProviderRecord`; only truthiness is used here. */
   get(providerID: string): unknown
   add(input: { info: ProviderInfoInput; models: readonly ModelInfoInput[] }): void
 }
 
-/**
- * Apply the current discovery state to a provider editor. Empty inventories
- * never add a provider (mirrors local.ts); an existing provider with an
- * emptied inventory is replaced (models removed).
- */
+/** Apply state to a provider editor. Empty inventories never add a provider; an existing one with emptied inventory is replaced. */
 export function applyState(editor: ProviderEditorLike, state: ServerState): void {
   if (state.models.length === 0 && !editor.get(state.providerID)) return
   editor.add({ info: state.providerInfo, models: state.models })

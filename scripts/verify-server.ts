@@ -1,36 +1,22 @@
 /**
- * verify-server — exercise EVERY server-facing plugin function against a real
- * llama.cpp-family server and report, per function, whether the outcome was
- * expected (ok), an error, or a legitimate skip — plus which server endpoints
- * each function actually called.
+ * verify-server — run the real plugin paths (parseConfig, DiscoveryManager,
+ * behavior resolvers, ensureLoaded, `llama_models` tool) against a real
+ * llama.cpp-family server, reporting ok/error/skip per function plus the
+ * endpoints each hit. Not covered: commands, diagnostics, TUI/RPC, GUI.
  *
- * Usage:
- *   bun scripts/verify-server.ts http://localhost:8080
- *   LLAMA_SERVER_URL=http://localhost:8080 bun scripts/verify-server.ts
- *   OPENCODE_LLAMA_SERVERS=http://localhost:8080 bun scripts/verify-server.ts
- *   npm run verify -- http://localhost:8080
- *
- * The URL is REQUIRED (positional arg wins, then LLAMA_SERVER_URL, then
- * OPENCODE_LLAMA_SERVERS). Exits non-zero if any function errored.
- *
- * This runs the plugin's real code paths (parseConfig, DiscoveryManager,
- * behaviorFor resolvers, ensureLoaded, the llama_models tool handler) — not a
- * reimplementation — so a green run means the whole plugin works against the
- * server, and the endpoint ledger shows exactly which endpoints were hit.
+ * Usage (Node >= 22.18, built-in type stripping): `node scripts/verify-server.ts <url>`
+ * (or `LLAMA_SERVER_URL=` / `OPENCODE_LLAMA_SERVERS=`; positional wins).
+ * Exits non-zero if any function errored.
  */
-import { parseConfig } from "../src/config"
-import { DiscoveryManager, behaviorOptions, mergedOverrides } from "../src/discovery"
-import { ensureLoaded, type LifecycleDeps } from "../src/lifecycle"
-import { wireTool } from "../src/tool"
-import { LlamaApiClient } from "../src/api/client"
-import { behaviorFor, isPeerModel } from "../src/servers/behavior"
-import type { PluginOptionsInput } from "../src/types"
+import { parseConfig } from "../src/config.ts"
+import { DiscoveryManager, behaviorOptions, mergedOverrides } from "../src/discovery.ts"
+import { ensureLoaded, type LifecycleDeps } from "../src/lifecycle.ts"
+import { wireTool } from "../src/tool.ts"
+import { LlamaApiClient, errorMessage } from "../src/api/client.ts"
+import { behaviorFor, isPeerModel } from "../src/servers/behavior.ts"
+import type { PluginOptionsInput } from "../src/types.ts"
 
-// ---------------------------------------------------------------------------
-// Endpoint ledger: wrap global fetch so every request the plugin makes is
-// recorded (method + path). The ledger drives both per-function attribution
-// and the final coverage summary.
-// ---------------------------------------------------------------------------
+// Endpoint ledger: wrap global fetch to record every request (method + path) for per-function attribution and coverage.
 
 interface CallRecord {
   method: string
@@ -70,9 +56,7 @@ function formatCalls(slice: CallRecord[]): string[] {
   return out
 }
 
-// ---------------------------------------------------------------------------
 // Reporter: one entry per plugin function.
-// ---------------------------------------------------------------------------
 
 type Status = "ok" | "error" | "skip"
 
@@ -91,7 +75,7 @@ async function run(name: string, fn: () => Promise<{ status: Status; detail: str
   try {
     outcome = await fn()
   } catch (err) {
-    outcome = { status: "error", detail: err instanceof Error ? err.message : String(err) }
+    outcome = { status: "error", detail: errorMessage(err) }
   }
   checks.push({ name, status: outcome.status, detail: outcome.detail, endpoints: formatCalls(calls.slice(before)) })
 }
@@ -102,24 +86,26 @@ function section(title: string): void {
   console.log(`\n── ${title} ${"─".repeat(Math.max(0, 60 - title.length))}`)
 }
 
-// ---------------------------------------------------------------------------
 // Resolve the required server URL.
-// ---------------------------------------------------------------------------
-
-const url = process.argv[2] ?? process.env.LLAMA_SERVER_URL ?? process.env.OPENCODE_LLAMA_SERVERS?.split(",")[0]?.trim()
+// OPENCODE_LLAMA_SERVERS is `;`-separated (as parseConfig reads it); take the first non-empty segment.
+const url =
+  process.argv[2] ??
+  (process.env.LLAMA_SERVER_URL?.trim() || undefined) ??
+  process.env.OPENCODE_LLAMA_SERVERS?.split(";")
+    .map((segment) => segment.trim())
+    .find((segment) => segment.length > 0)
 if (!url || url.trim().length === 0) {
   console.error("verify-server: a server URL is required.")
-  console.error("Usage: bun scripts/verify-server.ts <url>")
-  console.error("   or: LLAMA_SERVER_URL=<url> bun scripts/verify-server.ts")
-  console.error("   or: OPENCODE_LLAMA_SERVERS=<url> bun scripts/verify-server.ts")
+  console.error("Usage: node scripts/verify-server.ts <url>")
+  console.error("   or: LLAMA_SERVER_URL=<url> node scripts/verify-server.ts")
+  console.error("   or: OPENCODE_LLAMA_SERVERS=<url> node scripts/verify-server.ts")
   process.exit(1)
 }
 const serverUrl = url.trim()
 
 console.log(`verify-server: ${serverUrl}`)
 
-// Empty env so the explicit server wins over any shell-configured servers
-// (parseConfig gives env vars priority over options.servers).
+// Empty env: env vars would outrank options.servers in parseConfig.
 const { config, errors, warnings } = parseConfig({ servers: [{ url: serverUrl }] } satisfies PluginOptionsInput, {})
 for (const warning of warnings) console.warn(`warn: ${warning}`)
 if (errors.length > 0) {
@@ -128,10 +114,7 @@ if (errors.length > 0) {
 }
 console.log(`config: ok (${config.servers.length} server)`)
 
-// ---------------------------------------------------------------------------
-// Phase 1 — discovery: probeServer (/health, /props, /v1/models), detectMode,
-// buildModels (per-model /props?model= resolvers).
-// ---------------------------------------------------------------------------
+// Phase 1 — discovery: probeServer, detectMode, buildModels.
 
 section("discovery")
 
@@ -153,6 +136,10 @@ if (!state || state.health !== "ok" || state.models.length === 0) {
     `\nNo healthy server inventory (health=${state?.health ?? "n/a"}, models=${state?.models.length ?? 0}). ` +
       "Skipping per-model, lifecycle, and tool-load phases — there is nothing to act on.",
   )
+  // Healthy but zero models is a failure (the check above would report ok), so record it explicitly.
+  if (state?.health === "ok" && state.models.length === 0) {
+    checks.push({ name: "discovery inventory", status: "error", detail: "no models discovered", endpoints: [] })
+  }
   report()
   process.exit(checks.some((check) => check.status === "error") ? 1 : 0)
 }
@@ -165,12 +152,7 @@ for (const def of state.models) {
   )
 }
 
-// ---------------------------------------------------------------------------
-// Phase 2 — per-model behavior resolvers (status, capabilities, contextSize,
-// reasoningLevels, supportsReasoning, toolsSupported, isPeerModel). A FRESH
-// client is used so each model's first probe is live, not a discovery cache
-// hit — these functions are exercised against the server, not memory.
-// ---------------------------------------------------------------------------
+// Phase 2 — per-model behavior resolvers. Fresh client per model, so probes are live, not discovery-cache hits.
 
 section("behavior resolvers (per model)")
 
@@ -178,42 +160,59 @@ const providerID = state.providerID
 const mode = state.mode
 const behaviorOptionsForServer = behaviorOptions(config, mergedOverrides(config, state.server))
 
+const MODEL_STATUSES = new Set(["loaded", "loading", "failed", "sleeping", "unloaded", "unmanaged", "unknown"])
+const MODALITIES = new Set(["text", "image", "video", "audio"])
+
 for (const def of state.models) {
   const modelID = def.id
   const client = new LlamaApiClient(serverUrl, { timeoutMs: config.requestTimeoutMs })
   const behavior = behaviorFor(mode, client, behaviorOptionsForServer)
-  await run(`    ${modelID} · status`, async () => ({ status: "ok", detail: await behavior.status(modelID) }))
-  await run(`    ${modelID} · capabilities`, async () => ({
-    status: "ok",
-    detail: `[${(await behavior.capabilities(modelID)).join("+")}]`,
-  }))
-  await run(`    ${modelID} · contextSize`, async () => ({
-    status: "ok",
-    detail: String(await behavior.contextSize(modelID)),
-  }))
-  await run(`    ${modelID} · reasoningLevels`, async () => ({
-    status: "ok",
-    detail: JSON.stringify(await behavior.reasoningLevels(modelID)),
-  }))
-  await run(`    ${modelID} · supportsReasoning`, async () => ({
-    status: "ok",
-    detail: String(await behavior.supportsReasoning(modelID)),
-  }))
-  await run(`    ${modelID} · toolsSupported`, async () => ({
-    status: "ok",
-    detail: String(await behavior.toolsSupported(modelID)),
-  }))
-  await run(`    ${modelID} · isPeerModel`, async () => ({
-    status: "ok",
-    detail: String(await isPeerModel(client, modelID)),
-  }))
+  await run(`    ${modelID} · status`, async () => {
+    const value = await behavior.status(modelID)
+    return MODEL_STATUSES.has(value)
+      ? { status: "ok", detail: value }
+      : { status: "error", detail: `unexpected status: ${value}` }
+  })
+  await run(`    ${modelID} · capabilities`, async () => {
+    const value = await behavior.capabilities(modelID)
+    const detail = `[${value.join("+")}]`
+    return value.length > 0 && value.includes("text") && value.every((m) => MODALITIES.has(m))
+      ? { status: "ok", detail }
+      : { status: "error", detail: `unexpected capabilities: ${detail}` }
+  })
+  await run(`    ${modelID} · contextSize`, async () => {
+    const value = await behavior.contextSize(modelID)
+    return Number.isInteger(value) && value > 0
+      ? { status: "ok", detail: String(value) }
+      : { status: "error", detail: `unexpected contextSize: ${value}` }
+  })
+  await run(`    ${modelID} · reasoningLevels`, async () => {
+    const value = await behavior.reasoningLevels(modelID)
+    return Array.isArray(value) && value.every((level) => typeof level === "string")
+      ? { status: "ok", detail: JSON.stringify(value) }
+      : { status: "error", detail: `unexpected reasoningLevels: ${JSON.stringify(value)}` }
+  })
+  await run(`    ${modelID} · supportsReasoning`, async () => {
+    const value = await behavior.supportsReasoning(modelID)
+    return typeof value === "boolean"
+      ? { status: "ok", detail: String(value) }
+      : { status: "error", detail: `unexpected supportsReasoning: ${String(value)}` }
+  })
+  await run(`    ${modelID} · toolsSupported`, async () => {
+    const value = await behavior.toolsSupported(modelID)
+    return typeof value === "boolean" || value === undefined
+      ? { status: "ok", detail: String(value) }
+      : { status: "error", detail: `unexpected toolsSupported: ${String(value)}` }
+  })
+  await run(`    ${modelID} · isPeerModel`, async () => {
+    const value = await isPeerModel(client, modelID)
+    return typeof value === "boolean"
+      ? { status: "ok", detail: String(value) }
+      : { status: "error", detail: `unexpected isPeerModel: ${String(value)}` }
+  })
 }
 
-// ---------------------------------------------------------------------------
-// Phase 3 — lifecycle on the first model: ensureLoaded (load + poll), then
-// status, then unload. Mode-dependent: load/unload may be legitimately
-// unsupported (generic) — reported as skip, not error.
-// ---------------------------------------------------------------------------
+// Phase 3 — lifecycle on the first model: ensureLoaded, status, unload (unsupported modes are skips, not errors).
 
 section("lifecycle (first model)")
 
@@ -224,7 +223,8 @@ if (!first) {
   const modelID = first.id
   const deps: LifecycleDeps = {
     manager,
-    config,
+    autoloadOnSelect: config.autoloadOnSelect,
+    autoloadOnMessage: config.autoloadOnMessage,
     log: (message) => console.warn(`lifecycle: ${message}`),
     inflight: new Map(),
     loadFailures: new Map(),
@@ -246,16 +246,17 @@ if (!first) {
     await run("behavior.unload", async () => {
       if (!behavior.supportsUnload) return { status: "skip", detail: `mode ${behavior.mode} does not support unload` }
       await behavior.unload(modelID)
-      return { status: "ok", detail: "unloaded" }
+      // unload() silently no-ops for untouched models: verify end state instead of claiming success.
+      const after = await behavior.status(modelID)
+      // `sleeping` is a terminal unload state (no longer resident).
+      return after === "unloaded" || after === "sleeping"
+        ? { status: "ok", detail: after }
+        : { status: "skip", detail: `unload returned silently; status is ${after}` }
     })
   }
 }
 
-// ---------------------------------------------------------------------------
-// Phase 4 — the llama_models tool handler (list / load / unload), wired
-// through the real wireTool with a minimal host shim that captures the
-// registered tool, then invoking its execute() directly.
-// ---------------------------------------------------------------------------
+// Phase 4 — `llama_models` tool (list/load/unload) via the real wireTool, captured through a minimal host shim.
 
 section("tool: llama_models")
 
@@ -278,10 +279,11 @@ const hostShim = {
     },
   },
 }
-// wireTool only touches ctx.tool; the shim is cast to the host context type.
+// wireTool only touches ctx.tool; cast the shim to the host context type.
 await wireTool(hostShim as never, {
   manager,
-  config,
+  autoloadOnSelect: config.autoloadOnSelect,
+  autoloadOnMessage: config.autoloadOnMessage,
   log: (message) => console.warn(`tool: ${message}`),
   inflight: new Map(),
   loadFailures: new Map(),
@@ -301,18 +303,25 @@ if (!capturedTool) {
     const ref = modelID.includes("/") ? `${providerID}/${modelID}` : modelID
     await run("tool load", async () => {
       const result = await capturedTool?.execute({ action: "load", model: ref }, { signal })
-      return { status: "ok", detail: (result?.content ?? "").replace(/\s+/g, " ").slice(0, 200) }
+      const detail = (result?.content ?? "").replace(/\s+/g, " ").slice(0, 200)
+      if (detail.includes("is loaded on")) return { status: "ok", detail }
+      // Generic-mode servers and llama-swap peers have no load lifecycle.
+      if (detail.includes("was not loaded:")) return { status: "skip", detail }
+      return { status: "error", detail: detail || "no result" }
     })
     await run("tool unload", async () => {
       const result = await capturedTool?.execute({ action: "unload", model: ref }, { signal })
-      return { status: "ok", detail: (result?.content ?? "").replace(/\s+/g, " ").slice(0, 200) }
+      const detail = (result?.content ?? "").replace(/\s+/g, " ").slice(0, 200)
+      return detail.includes("was unloaded from") ||
+        detail.includes("was already") ||
+        (detail.includes("is sleeping") && detail.includes("after unload"))
+        ? { status: "ok", detail }
+        : { status: "error", detail: detail || "no result" }
     })
   }
 }
 
-// ---------------------------------------------------------------------------
 // Report.
-// ---------------------------------------------------------------------------
 
 function report(): void {
   section("results")

@@ -22,6 +22,11 @@ describe("resolveSecret", () => {
     expect(resolveSecret("${MY_KEY}", { MY_KEY: "from-map" })).toBe("from-map")
   })
 
+  it("trims whitespace around resolved env values", () => {
+    expect(resolveSecret("$MY_KEY", { MY_KEY: "  value\n" })).toBe("value")
+    expect(resolveSecret("${MY_KEY}", { MY_KEY: "\tvalue " })).toBe("value")
+  })
+
   it("prefers the provided env map over process.env", () => {
     // HOME exists in process.env; the map must win.
     expect(resolveSecret("$HOME", { HOME: "/map/home" })).toBe("/map/home")
@@ -36,16 +41,36 @@ describe("resolveSecret", () => {
       // process.env fallback for a present key.
       expect(resolveSecret(`$${key}`, { [key]: "" })).toBeUndefined()
       expect(resolveSecret(`$${key}`, { [key]: "  " })).toBeUndefined()
-      // A missing key falls through to process.env.
-      expect(resolveSecret(`$${key}`, {})).toBe("from-process")
     } finally {
       if (previous === undefined) delete process.env[key]
       else process.env[key] = previous
     }
   })
 
-  it("falls back to process.env when the map lacks the variable", () => {
-    expect(resolveSecret("$HOME")).toBeDefined()
+  it("does not leak process.env when an explicitly empty env map is injected", () => {
+    const key = "TEST_INJECTED_EMPTY_ENV"
+    const previous = process.env[key]
+    process.env[key] = "from-process"
+    try {
+      // An injected {} is an isolated env: a missing key must not fall
+      // through to the real process env.
+      expect(resolveSecret(`$${key}`, {})).toBeUndefined()
+      expect(resolveSecret(`\${${key}}`, {})).toBeUndefined()
+    } finally {
+      if (previous === undefined) delete process.env[key]
+      else process.env[key] = previous
+    }
+  })
+
+  it("falls back to process.env when no map is injected", () => {
+    // A var set by the test itself: HOME is not guaranteed on Windows.
+    const key = "TEST_PROCESS_ENV_FALLBACK"
+    process.env[key] = "from-process"
+    try {
+      expect(resolveSecret(`$${key}`)).toBe("from-process")
+    } finally {
+      delete process.env[key]
+    }
   })
 
   it("returns undefined for missing variables", () => {
@@ -68,16 +93,21 @@ describe("resolveSecret", () => {
 
   it("resolves !command to trimmed stdout", () => {
     expect(resolveSecret("!echo hello")).toBe("hello")
-    expect(resolveSecret("!echo '  spaced  '")).toBe("spaced")
+    // Single-quote stripping is POSIX-shell behavior; cmd.exe (Windows)
+    // prints the quotes literally, so this assertion is POSIX-only.
+    if (process.platform !== "win32") expect(resolveSecret("!echo '  spaced  '")).toBe("spaced")
   })
 
   it("returns undefined when the command fails", () => {
+    // `exit 3` works in both shells; `false` is a POSIX builtin only.
     expect(resolveSecret("!exit 3")).toBeUndefined()
-    expect(resolveSecret("!false")).toBeUndefined()
+    if (process.platform !== "win32") expect(resolveSecret("!false")).toBeUndefined()
   })
 
   it("returns undefined when the command prints nothing", () => {
-    expect(resolveSecret("!true")).toBeUndefined()
-    expect(resolveSecret("!echo '   '")).toBeUndefined()
+    // `true` is a POSIX builtin only; on Windows use a silent cmd builtin.
+    if (process.platform === "win32") expect(resolveSecret("!rem")).toBeUndefined()
+    else expect(resolveSecret("!true")).toBeUndefined()
+    if (process.platform !== "win32") expect(resolveSecret("!echo '   '")).toBeUndefined()
   })
 })

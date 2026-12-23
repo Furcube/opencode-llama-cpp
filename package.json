@@ -5,7 +5,7 @@
   "description": "OpenCode plugin for llama.cpp servers: model discovery, context/multimodal detection, auto-load, and model lifecycle management.",
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": ">=22.18"
   },
   "prettier": {
     "semi": false,
@@ -21,10 +21,16 @@
     "openai-compatible"
   ],
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./tui": "./tui.tsx",
+    "./rpc": "./rpc.ts",
+    "./gui-experimental": "./gui-experimental/plugin.toml"
   },
   "files": [
-    "src"
+    "src",
+    "tui.tsx",
+    "rpc.ts",
+    "gui-experimental"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
@@ -33,7 +39,8 @@
     "format:check": "prettier --check .",
     "test": "vitest run",
     "test:e2e": "vitest run --config vitest.e2e.config.ts",
-    "verify": "bun scripts/verify-server.ts",
+    "verify": "node scripts/verify-server.ts",
+    "dist": "node scripts/dist.ts",
     "test:watch": "vitest",
     "validate": "npm run typecheck && npm run lint && npm run format:check && npm run test"
   },
@@ -45,12 +52,15 @@
   "devDependencies": {
     "@opencode/plugin": "^2.0.27 || ^0.0.0-dev",
     "@opencode/schema": "^2.0.27 || ^0.0.0-dev",
-    "@tsconfig/bun": "1.0.9",
-    "@types/bun": "1.4.3",
+    "@opentui/core": "^0.9.19",
+    "@opentui/solid": "^0.9.19",
+    "@types/node": "^22.20.8",
     "effect": "^4.0.0",
+    "fflate": "^0.8.4",
     "oxlint": "^1.98.0",
     "prettier": "^3.6.2",
-    "typescript": "^5.9.3",
+    "solid-js": "^1.9.21",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
     "vitest": "^4.0.0"
   }
 }

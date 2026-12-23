@@ -1,21 +1,13 @@
-import { FALLBACK_CTX } from "./constants"
-import { normalizeServerUrl, parseUrls } from "./utils/urls"
-import { resolveSecret } from "./utils/shell"
-import type { ModelOverride, ParseResult, PluginConfig, PluginOptionsInput, ServerConfig } from "./types"
+import { FALLBACK_CTX } from "./constants.ts"
+import { normalizeServerUrl, parseUrls } from "./utils/urls.ts"
+import { uniqueId } from "./utils/unique-id.ts"
+import { resolveSecret } from "./utils/shell.ts"
+import type { ModelOverride, ParseResult, PluginConfig, ServerConfig } from "./types.ts"
 
 /**
- * Config parsing and validation for the plugin.
- *
- * Sources, in priority order (pi-llama-cpp compatible):
- * 1. `OPENCODE_LLAMA_SERVERS` env var — semicolon-separated URLs.
- * 2. `LLAMA_SERVER_URL` env var — legacy pi-compatible fallback.
- * 3. `options.servers` from the plugin entry in opencode.json.
- * 4. Default probe of `DEFAULT_SERVER_URL`.
- *
- * Validation is dependency-free: server-resolution failures are fatal
- * (`errors` — the plugin stays inactive); every optional scalar and override
- * field falls back to its default with a `warnings` entry, so a single typo
- * can never deactivate the whole integration.
+ * Config parsing (pi priority): `OPENCODE_LLAMA_SERVERS` → `LLAMA_SERVER_URL`
+ * → `options.servers` → default probe. Only a non-array `servers` is fatal;
+ * other problems warn and fall back, so one typo cannot deactivate the plugin.
  */
 
 /** Env var holding semicolon-separated server URLs; highest priority. */
@@ -25,14 +17,14 @@ export const ENV_SERVERS_LEGACY = "LLAMA_SERVER_URL"
 /** Default llama.cpp server URL probed when nothing is configured. */
 export const DEFAULT_SERVER_URL = "http://127.0.0.1:8080"
 
-/**
- * Sane minimums for the polling intervals (M6): a near-zero value would
- * hammer every server with full probe passes (or status probes during
- * loads) as fast as responses arrive. Values below the minimum are clamped
- * with a warning — the reentrancy guard alone does not rate-limit.
- */
+/** Sane minimums: near-zero intervals would hammer servers; near-zero timeouts would fail everything. Clamped with a warning. */
 const MIN_POLL_INTERVAL_MS = 1_000
 const MIN_LOAD_POLL_INTERVAL_MS = 100
+const MIN_LOAD_POLL_TIMEOUT_MS = 1_000
+const MIN_REQUEST_TIMEOUT_MS = 100
+
+/** HTTP token characters for a header name (RFC 9110 `token`); `fetch` throws on anything else. */
+const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
 
 /** Defaults for every scalar option; pi-llama-cpp compatible where applicable. */
 export const DEFAULTS = {
@@ -47,13 +39,7 @@ export const DEFAULTS = {
   maxOutputTokens: 32_768,
 } as const
 
-/**
- * Parses and validates raw plugin options (`ctx.options`) plus the process
- * environment into a fully resolved {@link PluginConfig}.
- *
- * @param options - Raw options object from the `plugins` entry in opencode.json.
- * @param env - Environment to read server URLs and `$VAR` secrets from; defaults to `process.env`.
- */
+/** Parse `ctx.options` + env into a resolved {@link PluginConfig}. */
 export function parseConfig(options: unknown, env: NodeJS.ProcessEnv = process.env): ParseResult {
   const errors: string[] = []
   const warnings: string[] = []
@@ -85,9 +71,19 @@ export function parseConfig(options: unknown, env: NodeJS.ProcessEnv = process.e
         warnings,
       ) ?? DEFAULTS.loadPollIntervalMs,
     loadPollTimeoutMs:
-      asPositiveInt(record.loadPollTimeoutMs, "options.loadPollTimeoutMs", warnings) ?? DEFAULTS.loadPollTimeoutMs,
+      clampInterval(
+        asPositiveInt(record.loadPollTimeoutMs, "options.loadPollTimeoutMs", warnings),
+        MIN_LOAD_POLL_TIMEOUT_MS,
+        "options.loadPollTimeoutMs",
+        warnings,
+      ) ?? DEFAULTS.loadPollTimeoutMs,
     requestTimeoutMs:
-      asPositiveInt(record.requestTimeoutMs, "options.requestTimeoutMs", warnings) ?? DEFAULTS.requestTimeoutMs,
+      clampInterval(
+        asPositiveInt(record.requestTimeoutMs, "options.requestTimeoutMs", warnings),
+        MIN_REQUEST_TIMEOUT_MS,
+        "options.requestTimeoutMs",
+        warnings,
+      ) ?? DEFAULTS.requestTimeoutMs,
     defaultContextSize:
       asPositiveInt(record.defaultContextSize, "options.defaultContextSize", warnings) ?? DEFAULTS.defaultContextSize,
     maxOutputTokens:
@@ -98,46 +94,29 @@ export function parseConfig(options: unknown, env: NodeJS.ProcessEnv = process.e
   return { config, errors, warnings }
 }
 
-// ---------------------------------------------------------------------------
 // Server resolution
-// ---------------------------------------------------------------------------
 
 function resolveServers(input: unknown, env: NodeJS.ProcessEnv, errors: string[], warnings: string[]): ServerConfig[] {
   const warn = (message: string) => warnings.push(message)
-  // 1. Env override wins over everything (pi-llama-cpp: env > servers > legacy > default).
-  // Whitespace-only values count as unset, so the legacy var is still consulted (B4).
-  // Note: env sources are URL-only — apiKey/headers/overrides come from the
-  // options path (env vars carry no per-server metadata beyond the URL).
+  // Env wins (whitespace-only counts as unset); env is URL-only — no apiKey/headers/overrides.
   const envRaw = env[ENV_SERVERS]?.trim() || env[ENV_SERVERS_LEGACY]?.trim() || ""
   if (envRaw.length > 0) {
     const urls = parseUrls(envRaw, warn)
-    // Same dedup as the options path: duplicate URLs would collide downstream.
-    // Dedup (and the stored URL) use normalizeServerUrl — the same normalizer
-    // the HTTP client uses (M3): http://h and http://h/v1 are ONE server.
+    // Dedup with normalizeServerUrl (client's normalizer): http://h and http://h/v1 are one server.
     const seen = new Set<string>()
     const servers: ServerConfig[] = []
     for (const rawUrl of urls) {
-      const url = normalizeServerUrl(rawUrl)
-      if (seen.has(url)) {
-        warn(`Ignoring duplicate server URL '${url}'`)
-        continue
-      }
-      seen.add(url)
       // Number the servers actually kept, so names never skip.
-      servers.push(makeServer(url, `env-${servers.length + 1}`, undefined, {}, {}, true, warnings, env))
+      pushServerOnce(seen, servers, rawUrl, warn, (url) =>
+        makeServer(url, `env-${servers.length + 1}`, { headers: {} }, {}, true),
+      )
     }
-    // An env var that is set but yields no usable servers is authoritative:
-    // falling through to options/default would silently probe an unintended
-    // server and mask the misconfiguration (B3).
+    // Set-but-unusable env is authoritative: falling through would silently probe an unintended server.
     return servers
   }
 
-  // 2. Explicit servers from plugin options. An explicit list (even an empty
-  //    one) means "these are the servers" — the default probe only runs when
-  //    the option is absent. `null` is a JSON mistake (template leftover),
-  //    not an explicit "no servers" — that is `[]` — so it warns and falls
-  //    through to the default probe instead of deactivating the plugin (M11,
-  //    consistent with the warn-and-recover policy for optional values).
+  // Explicit list (even `[]`) means "these are the servers"; default probe only when absent.
+  // `null` is a mistake, not "no servers" (`[]` is), so warn and fall through to the default.
   if (input === null) {
     warnings.push("options.servers is null — treating as unset (use [] to configure no servers)")
   }
@@ -150,10 +129,7 @@ function resolveServers(input: unknown, env: NodeJS.ProcessEnv, errors: string[]
     const seen = new Set<string>()
     const usedNames = new Set<string>()
     for (const entry of input) {
-      // Malformed entries are dropped with a warning, not fatal: one bad
-      // entry in a multi-server config must not deactivate the valid ones
-      // (D1). An explicit list that yields zero servers stays inactive via
-      // the empty-list path in the plugin entry.
+      // Malformed entries warn and are dropped, not fatal.
       const record = asRecord(entry, "options.servers[] entry", warnings)
       if (!record) continue
       const rawUrl = record.url
@@ -162,74 +138,109 @@ function resolveServers(input: unknown, env: NodeJS.ProcessEnv, errors: string[]
         continue
       }
       const name = asString(record.name, "options.servers[].name", warnings)
-      // Invalid headers are droppable like other optional fields: warn and
-      // continue without them rather than deactivating the whole plugin.
       const headers = asRecord(record.headers, "options.servers[].headers", warnings)
       const serverOverrides = parseOverrides(record.overrides, warnings, "options.servers[].overrides")
+      // Secrets resolve lazily in `build` (dedup drops duplicates first) and are cached per entry.
+      let secrets: ResolvedServerSecrets | undefined
       for (const parsedUrl of parseUrls(rawUrl, warn)) {
-        // normalizeServerUrl keeps the dedup key identical to the client's
-        // base URL (M3): /v1 variants of one server collapse to one entry.
-        const url = normalizeServerUrl(parsedUrl)
-        if (seen.has(url)) {
-          warnings.push(`Ignoring duplicate server URL '${url}'`)
-          continue
-        }
-        seen.add(url)
-        // One entry may expand to several URLs; keep names unique so provider IDs never collide.
-        const base = name ?? `server-${servers.length + 1}`
-        let unique = base
-        for (let suffix = 2; usedNames.has(unique); suffix++) unique = `${base}-${suffix}`
-        usedNames.add(unique)
-        servers.push(makeServer(url, unique, record.apiKey, headers, serverOverrides, true, warnings, env))
+        pushServerOnce(seen, servers, parsedUrl, warn, (url) => {
+          // One entry may expand to several URLs; keep names unique for provider IDs.
+          const base = name ?? `server-${servers.length + 1}`
+          const unique = uniqueId(base, usedNames)
+          secrets ??= resolveServerSecrets(
+            record.apiKey,
+            headers,
+            warnings,
+            env,
+            name ?? `server-${servers.length + 1}`,
+          )
+          return makeServer(url, unique, secrets, serverOverrides, true)
+        })
       }
     }
     return servers
   }
 
   // 3. Default probe — nothing configured.
-  return [makeServer(DEFAULT_SERVER_URL, "default", undefined, {}, {}, false, warnings, env)]
+  return [makeServer(DEFAULT_SERVER_URL, "default", { headers: {} }, {}, false)]
 }
 
-function makeServer(
-  url: string,
-  name: string,
+/** Normalize, de-duplicate, and push one server; `build` runs only for new URLs. */
+function pushServerOnce(
+  seen: Set<string>,
+  servers: ServerConfig[],
+  rawUrl: string,
+  warn: (message: string) => void,
+  build: (url: string) => ServerConfig,
+): void {
+  const url = normalizeServerUrl(rawUrl) // dedup key = client's base URL (/v1 variants collapse)
+  if (seen.has(url)) {
+    warn(`Ignoring duplicate server URL '${url}'`)
+    return
+  }
+  seen.add(url)
+  servers.push(build(url))
+}
+
+interface ResolvedServerSecrets {
+  apiKey?: string
+  headers: Record<string, string>
+}
+
+/** Resolve a server entry's apiKey/headers once; unresolvable values are dropped with warnings. */
+function resolveServerSecrets(
   apiKeyRaw: unknown,
   headers: Record<string, unknown> | undefined,
-  overrides: Record<string, ModelOverride>,
-  explicit: boolean,
   warnings: string[],
   env: NodeJS.ProcessEnv,
-): ServerConfig {
-  const server: ServerConfig = { url, name, headers: {}, overrides, explicit }
-
+  name: string,
+): ResolvedServerSecrets {
+  const resolved: ResolvedServerSecrets = { headers: {} }
   if (apiKeyRaw !== undefined) {
     if (typeof apiKeyRaw !== "string" || apiKeyRaw.trim().length === 0) {
       warnings.push(`Server '${name}': ignored non-string or empty apiKey`)
     } else {
       const apiKey = resolveSecret(apiKeyRaw.trim(), env)
       if (apiKey === undefined) warnings.push(`Server '${name}': could not resolve apiKey — continuing without it`)
-      else server.apiKey = apiKey
+      else resolved.apiKey = apiKey
     }
   }
-
   if (headers !== undefined) {
     for (const [header, rawValue] of Object.entries(headers)) {
+      if (!HEADER_NAME_RE.test(header)) {
+        warnings.push(`Server '${name}': ignored invalid header name '${header}'`)
+        continue
+      }
       if (typeof rawValue !== "string" || rawValue.trim().length === 0) {
         warnings.push(`Server '${name}': ignored non-string or empty header '${header}'`)
         continue
       }
-      const resolved = resolveSecret(rawValue.trim(), env)
-      if (resolved === undefined) warnings.push(`Server '${name}': could not resolve header '${header}' — omitted`)
-      else server.headers[header] = resolved
+      const value = resolveSecret(rawValue.trim(), env)
+      if (value === undefined) warnings.push(`Server '${name}': could not resolve header '${header}' — omitted`)
+      else resolved.headers[header] = value
     }
   }
-
-  return server
+  return resolved
 }
 
-// ---------------------------------------------------------------------------
+function makeServer(
+  url: string,
+  name: string,
+  secrets: ResolvedServerSecrets,
+  overrides: Record<string, ModelOverride>,
+  explicit: boolean,
+): ServerConfig {
+  return {
+    url,
+    name,
+    ...(secrets.apiKey !== undefined ? { apiKey: secrets.apiKey } : {}),
+    headers: { ...secrets.headers },
+    overrides,
+    explicit,
+  }
+}
+
 // Overrides
-// ---------------------------------------------------------------------------
 
 function parseOverrides(raw: unknown, warnings: string[], label = "options.overrides"): Record<string, ModelOverride> {
   const record = asRecord(raw, label, warnings)
@@ -242,13 +253,13 @@ function parseOverrides(raw: unknown, warnings: string[], label = "options.overr
       warnings.push(`${label} contains an empty model ID`)
       continue
     }
-    // Keys that trim to the same model ID would silently overwrite; warn so
-    // the later-wins behavior is visible.
+    // Duplicate keys trimming to one ID: later wins — drop earlier up front so it holds even if the later is malformed.
     const previousKey = seenKeys.get(modelID)
     if (previousKey !== undefined) {
       warnings.push(
         `${label} has duplicate keys '${previousKey}' and '${key}' (both trim to '${modelID}') — the later entry wins`,
       )
+      delete overrides[modelID]
     }
     seenKeys.set(modelID, key)
     const entry = asRecord(value, `${label}['${key}']`, warnings)
@@ -271,11 +282,7 @@ function parseOverrides(raw: unknown, warnings: string[], label = "options.overr
   return overrides
 }
 
-// ---------------------------------------------------------------------------
-// Field validators — each returns undefined for absent values, pushes a
-// problem to the given `problems` list (the fatal `errors` list, or the
-// non-fatal `warnings` list — invalid values then fall back to defaults).
-// ---------------------------------------------------------------------------
+// Field validators: `undefined` for absent values, warn (never fatal) for invalid ones → defaults.
 
 function asRecord(value: unknown, label: string, problems: string[]): Record<string, unknown> | undefined {
   if (value === undefined) return undefined
@@ -322,7 +329,7 @@ function asSortBy(value: unknown, label: string, problems: string[]): "asc" | "d
   return value
 }
 
-/** Clamp a validated interval scalar to its sane minimum, warning when clamped (M6). */
+/** Clamp a validated interval scalar to its sane minimum, warning when clamped. */
 function clampInterval(value: number | undefined, min: number, label: string, warnings: string[]): number | undefined {
   if (value === undefined) return undefined
   if (value < min) {
@@ -340,6 +347,3 @@ function asStringArray(value: unknown, label: string, problems: string[]): strin
   }
   return (value as string[]).map((item) => item.trim())
 }
-
-/** Convenience re-export so callers can type the raw options shape. */
-export type { PluginOptionsInput }

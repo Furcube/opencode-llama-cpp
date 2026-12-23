@@ -1,0 +1,5 @@
+id = "opencode-plugin-llama-cpp"
+name = "llama.cpp diagnostics"
+version = "0.1.0"
+contract = "1.21"
+description = "Shows the llama.cpp diagnostics report (from /llama-diag) in a dialog"

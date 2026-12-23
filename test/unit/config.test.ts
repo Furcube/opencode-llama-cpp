@@ -82,6 +82,15 @@ describe("parseConfig — servers from options", () => {
     expect(warnings.some((w) => w.includes("duplicate"))).toBe(true)
   })
 
+  it("de-duplicates //v1 variants of the same server", () => {
+    const { config, warnings } = parse({
+      servers: [{ url: "http://127.0.0.1:8080" }, { url: "http://127.0.0.1:8080//v1" }],
+    })
+    expect(config.servers).toHaveLength(1)
+    expect(config.servers[0]!.url).toBe("http://127.0.0.1:8080")
+    expect(warnings.some((w) => w.includes("duplicate"))).toBe(true)
+  })
+
   it("treats servers: null as unset with a warning, not fatal (M11)", () => {
     // null is a JSON mistake (template leftover), not an explicit "no servers"
     // — that is []. It warns and falls through to the default probe.
@@ -263,11 +272,44 @@ describe("parseConfig — secrets", () => {
     expect(warnings.some((w) => w.includes("could not resolve header 'X-Gone'"))).toBe(true)
   })
 
+  it("resolves secrets once per entry, not per expanded URL", () => {
+    const { config, warnings } = parse({
+      servers: [{ url: "http://a:1;http://b:2", apiKey: `$${MISSING_VAR}` }],
+    })
+    expect(config.servers).toHaveLength(2)
+    expect(warnings.filter((w) => w.includes("could not resolve apiKey"))).toHaveLength(1)
+  })
+
+  it("does not resolve secrets for duplicate URLs dropped by dedup", () => {
+    const { config, warnings } = parse({
+      servers: [
+        { url: "http://a:1", apiKey: `$${MISSING_VAR}` },
+        { url: "http://a:1", apiKey: `$${MISSING_VAR}` },
+      ],
+    })
+    expect(config.servers).toHaveLength(1)
+    expect(warnings.filter((w) => w.includes("could not resolve apiKey"))).toHaveLength(1)
+    expect(warnings.some((w) => w.includes("duplicate"))).toBe(true)
+  })
+
   it("keeps resolvable headers when siblings are dropped", () => {
     const { config } = parse({
       servers: [{ url: "http://a:1", headers: { "X-Ok": "value", "X-Gone": `$${MISSING_VAR}` } }],
     })
     expect(config.servers[0]!.headers).toEqual({ "X-Ok": "value" })
+  })
+
+  it("drops invalid header names with warnings and keeps valid ones", () => {
+    const { config, warnings } = parse({
+      servers: [
+        {
+          url: "http://a:1",
+          headers: { "": "value", "Bad Header": "value", "X-Ok": "value", "X-Also-Ok_1": "value" },
+        },
+      ],
+    })
+    expect(config.servers[0]!.headers).toEqual({ "X-Ok": "value", "X-Also-Ok_1": "value" })
+    expect(warnings.filter((w) => w.includes("invalid header name"))).toHaveLength(2)
   })
 
   it("treats empty env secrets as unresolvable", () => {
@@ -354,6 +396,22 @@ describe("parseConfig — scalar options", () => {
     expect(config.loadPollIntervalMs).toBe(100)
     expect(warnings).toEqual([])
   })
+
+  it("clamps below-minimum load/request timeouts with a warning", () => {
+    const { config, errors, warnings } = parse({ loadPollTimeoutMs: 10, requestTimeoutMs: 5 })
+    expect(errors).toEqual([])
+    expect(config.loadPollTimeoutMs).toBe(1000)
+    expect(config.requestTimeoutMs).toBe(100)
+    expect(warnings.some((w) => w.includes("loadPollTimeoutMs=10 is below the sane minimum"))).toBe(true)
+    expect(warnings.some((w) => w.includes("requestTimeoutMs=5 is below the sane minimum"))).toBe(true)
+  })
+
+  it("leaves at-or-above-minimum timeouts untouched", () => {
+    const { config, warnings } = parse({ loadPollTimeoutMs: 1000, requestTimeoutMs: 100 })
+    expect(config.loadPollTimeoutMs).toBe(1000)
+    expect(config.requestTimeoutMs).toBe(100)
+    expect(warnings).toEqual([])
+  })
 })
 
 describe("parseConfig — overrides", () => {
@@ -366,8 +424,15 @@ describe("parseConfig — overrides", () => {
   })
 
   it("warns on override keys that trim to the same model ID", () => {
-    const { warnings } = parse({ overrides: { " qwen": { maxTokens: 100 }, "qwen ": { maxTokens: 200 } } })
+    const { config, warnings } = parse({ overrides: { " qwen": { maxTokens: 100 }, "qwen ": { maxTokens: 200 } } })
     expect(warnings.some((w) => w.includes("duplicate keys"))).toBe(true)
+    expect(config.overrides["qwen"]).toEqual({ maxTokens: 200 })
+  })
+
+  it("drops the earlier duplicate when the later entry is malformed (later wins)", () => {
+    const { config, warnings } = parse({ overrides: { " qwen": { maxTokens: 100 }, "qwen ": "not-an-object" } })
+    expect(warnings.some((w) => w.includes("duplicate keys"))).toBe(true)
+    expect(config.overrides["qwen"]).toBeUndefined()
   })
 
   it("reports invalid per-server override entries", () => {

@@ -94,6 +94,18 @@ function mockHost(
         return { dispose: makeDispose("tool") }
       },
     },
+    command: {
+      transform: async (cb: (editor: { add: (def: unknown) => void }) => void) => {
+        cb({ add: () => {} })
+        return { dispose: makeDispose("command") }
+      },
+    },
+    rpc: {
+      register: async () => ({
+        events: { emit: async () => {} },
+        dispose: makeDispose("rpc"),
+      }),
+    },
   }
   return { ctx: ctx as unknown as Plugin.Context, state }
 }

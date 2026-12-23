@@ -1,13 +1,27 @@
 {
   "$schema": "https://json.schemastore.org/tsconfig.json",
-  "extends": "@tsconfig/bun/tsconfig.json",
   "compilerOptions": {
-    // types: bun for @types/bun during development; the plugin code itself is
-    // runtime-agnostic (the OpenCode host runs it on bun, engines.node covers
-    // CI/dev tooling on node).
-    "types": ["bun"],
+    // Base options inlined from @tsconfig/bun (no longer a dependency):
+    // bundler resolution + .ts-extension imports, strict, noEmit.
+    "lib": ["ESNext"],
+    "target": "ESNext",
+    "module": "Preserve",
+    "moduleDetection": "force",
+    "jsx": "react-jsx",
+    "allowJs": true,
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
     "noEmit": true,
-    "noUncheckedIndexedAccess": true
+    "strict": true,
+    "skipLibCheck": true,
+    "noFallthroughCasesInSwitch": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    // Node types only; the plugin code itself is runtime-agnostic (the
+    // OpenCode host runs it on its own runtime, engines.node covers
+    // CI/dev tooling on node).
+    "types": ["node"]
   },
-  "include": ["src", "test", "scripts"]
+  "include": ["src", "test", "scripts", "tui.tsx", "rpc.ts"]
 }

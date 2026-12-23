@@ -1,10 +1,4 @@
-/**
- * Response shapes of the llama.cpp server endpoints we consume.
- *
- * Types are deliberately loose where servers disagree (llama.cpp builds,
- * ik_llama.cpp, llama-swap, and derivatives each add fields); runtime guards
- * narrow only what the plugin actually branches on.
- */
+/** Response shapes consumed from llama.cpp-family endpoints; loose where builds disagree (ik_llama.cpp, llama-swap, derivatives). */
 
 /** Error object as returned by llama.cpp-family servers (`{"error": {...}}`). */
 export interface ErrorBody {
@@ -81,11 +75,7 @@ export interface ModelStatusInfo {
   args?: string[]
 }
 
-/**
- * `capabilities` block of some llama.cpp builds: an
- * object of boolean feature flags. ik_llama.cpp instead reports a plain
- * string array (e.g. `["multimodal"]`); see {@link ModelEntry.capabilities}.
- */
+/** `capabilities` flag object (llama.cpp); ik_llama.cpp instead reports a string array. */
 export interface ModelCapabilitiesFlags {
   chat?: boolean
   tools?: boolean
@@ -95,7 +85,6 @@ export interface ModelCapabilitiesFlags {
   image?: boolean
   video?: boolean
   audio?: boolean
-  decision?: unknown
   reasoning_efforts?: string[] | null
 }
 
@@ -107,10 +96,7 @@ export interface ModelEntry {
   owned_by?: string
   /** Training/full context length; 0 means "not reported" on some builds. */
   max_model_len?: number
-  /**
-   * Effective runtime context reported by llama.cpp routers (tracks the
-   * configured `--ctx-size`, clamped by KV-cache constraints when loaded).
-   */
+  /** Effective runtime context from routers (tracks `--ctx-size`, KV-clamped when loaded). */
   context_length?: number
   meta?: ModelMeta
   architecture?: ModelArchitecture
@@ -124,8 +110,7 @@ export interface ModelEntry {
 /** `GET /v1/models` (and `GET /models` on llama.cpp builds). */
 export interface ModelsListResponse {
   object?: string
-  /** Required in practice: `asModelsList` only returns the list when `data`
-   * is an array (the cast below enforces the narrowing). */
+  /** Required: `asModelsList` only returns when `data` is an array. */
   data: ModelEntry[]
 }
 
@@ -141,9 +126,7 @@ export interface RunningResponse {
   running?: RunningEntry[]
 }
 
-// ---------------------------------------------------------------------------
 // Runtime guards
-// ---------------------------------------------------------------------------
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -153,21 +136,31 @@ export function isModelEntry(value: unknown): value is ModelEntry {
   return isRecord(value) && typeof value.id === "string" && value.id.length > 0
 }
 
-/**
- * Narrow an unknown body to a models list. Returns `undefined` when the body
- * is not a plausible list response, so callers can degrade instead of crash.
- */
+/** Narrow a body to a models list, or `undefined` to degrade instead of crash. */
 export function asModelsList(body: unknown): ModelsListResponse | undefined {
   if (!isRecord(body)) return undefined
   if (!Array.isArray(body.data)) return undefined
-  // data is validated as an array above; the double cast carries the
-  // narrowing past Record<string, unknown> (data is required on the type).
-  return body as unknown as ModelsListResponse
+  return body as unknown as ModelsListResponse // validated above; cast past Record<string, unknown>
+}
+
+/** Cast a JSON-object body to `T`; `undefined` when it is not a JSON object. */
+function asRecordBody<T>(body: unknown): T | undefined {
+  return isRecord(body) ? (body as T) : undefined
 }
 
 /** Extract a props body; `undefined` when the response is not a JSON object (e.g. HTML). */
 export function asProps(body: unknown): PropsResponse | undefined {
-  return isRecord(body) ? (body as PropsResponse) : undefined
+  return asRecordBody<PropsResponse>(body)
+}
+
+/** Extract a health body; `undefined` when the response is not a JSON object. */
+export function asHealth(body: unknown): HealthResponse | undefined {
+  return asRecordBody<HealthResponse>(body)
+}
+
+/** Extract a running body; `undefined` when the response is not a JSON object. */
+export function asRunning(body: unknown): RunningResponse | undefined {
+  return asRecordBody<RunningResponse>(body)
 }
 
 /** Extract error details from an unknown error body. */

@@ -60,6 +60,8 @@ const stateFor = (config: PluginConfig): ServerState => {
     health: "unreachable",
     mode: "generic",
     models: [],
+    extra: {},
+    refreshedAt: undefined,
     providerInfo: buildProviderInfo(server, providerIdFor(server.name)),
     hash: "",
     failing: false,
@@ -90,6 +92,8 @@ describe("baseURLFor", () => {
     expect(baseURLFor("http://192.0.2.10:18080/")).toBe("http://192.0.2.10:18080/v1")
     expect(baseURLFor("http://192.0.2.10:18080/v1")).toBe("http://192.0.2.10:18080/v1")
     expect(baseURLFor("http://192.0.2.10:18080/proxy/v1/")).toBe("http://192.0.2.10:18080/proxy/v1")
+    expect(baseURLFor("http://192.0.2.10:18080//v1")).toBe("http://192.0.2.10:18080/v1")
+    expect(baseURLFor("http://192.0.2.10:18080/api//v1")).toBe("http://192.0.2.10:18080/api/v1")
   })
 })
 
@@ -107,9 +111,12 @@ describe("buildProviderInfo", () => {
   })
 
   it("carries resolved headers when present", () => {
-    const config = parseConfig({
-      servers: [{ url: TEST_BASE_URL, name: "test", headers: { "X-Proxy": "gateway" } }],
-    }).config
+    const config = parseConfig(
+      {
+        servers: [{ url: TEST_BASE_URL, name: "test", headers: { "X-Proxy": "gateway" } }],
+      },
+      {},
+    ).config
     const info = buildProviderInfo(config.servers[0]!, "llama-cpp-test")
     expect(info.headers).toEqual({ "X-Proxy": "gateway" })
   })
@@ -143,9 +150,27 @@ describe("buildModels", () => {
       { id: "str", created: "1700000000" },
       { id: "neg", created: -5 },
     ] as never[]
-    const models = await buildModels("p", entries, behavior, configFor())
+    const { models } = await buildModels("p", entries, behavior, configFor(), {})
     const released = Object.fromEntries(models.map((m) => [m.id, m.time.released]))
     expect(released).toEqual({ sec: 1_700_000_000_000, ms: 1_700_000_000_000, str: 0, neg: 0 })
+  })
+
+  it("dedupes duplicate ids, keeping the first eligible (non-embedding) entry", async () => {
+    const behavior = behaviorForRouter(
+      (url) => (url.endsWith("/v1/models") ? { body: { object: "list", data: [] } } : undefined),
+      "generic",
+    )
+    const entries = [
+      // An embedding duplicate must not suppress the later chat entry.
+      { id: "dup", capabilities: { embedding: true } },
+      { id: "dup" },
+      { id: "dup" },
+      { id: "other" },
+      { id: "other" },
+    ] as never[]
+    const { models, extra } = await buildModels("p", entries, behavior, configFor(), {})
+    expect(models.map((m) => m.id)).toEqual(["dup", "other"])
+    expect(Object.keys(extra).toSorted()).toEqual(["dup", "other"])
   })
 
   it("builds definitions from a llama.cpp server", async () => {
@@ -155,7 +180,13 @@ describe("buildModels", () => {
       return undefined
     }, "legacy")
     const config = configFor()
-    const models = await buildModels("llama-cpp-test", LLAMA_MODELS.data as never[], behavior, config)
+    const { models } = await buildModels(
+      "llama-cpp-test",
+      LLAMA_MODELS.data as never[],
+      behavior,
+      config,
+      config.overrides,
+    )
     expect(models).toHaveLength(1)
     expect(models[0]).toMatchObject({
       id: "test-model-7b",
@@ -190,9 +221,20 @@ describe("buildModels", () => {
       (url) => (url.endsWith("/v1/models") ? { body: modelsList } : undefined),
       "legacy",
     )
-    const models = await buildModels("p", modelsList.data as never[], behavior, configFor())
+    const { models } = await buildModels("p", modelsList.data as never[], behavior, configFor(), {})
     expect(models[0]!.variants).toEqual([])
     expect(models[0]!.body).toEqual({ chat_template_kwargs: { enable_thinking: false } })
+  })
+
+  it("defaults unknown tool support to false, not true", async () => {
+    const modelsList = { object: "list", data: [{ id: "silent-model", object: "model" }] }
+    const behavior = behaviorForRouter(
+      (url) => (url.endsWith("/v1/models") ? { body: modelsList } : undefined),
+      "generic",
+    )
+    const { models, extra } = await buildModels("p", modelsList.data as never[], behavior, configFor(), {})
+    expect(models[0]!.capabilities.tools).toBe(false)
+    expect(extra["silent-model"]!.toolsSource).toBe("unknown")
   })
 
   it("skips the thinking-disabled body on generic servers", async () => {
@@ -206,7 +248,7 @@ describe("buildModels", () => {
       (url) => (url.endsWith("/v1/models") ? { body: modelsList } : undefined),
       "generic",
     )
-    const models = await buildModels("p", modelsList.data as never[], behavior, configFor())
+    const { models } = await buildModels("p", modelsList.data as never[], behavior, configFor(), {})
     expect(models[0]!.variants).toEqual([])
     expect(models[0]!.body).toBeUndefined()
   })
@@ -222,7 +264,7 @@ describe("buildModels", () => {
       (url) => (url.endsWith("/v1/models") ? { body: modelsList } : undefined),
       "generic",
     )
-    const models = await buildModels("p", modelsList.data as never[], behavior, configFor())
+    const { models } = await buildModels("p", modelsList.data as never[], behavior, configFor(), {})
     expect(models[0]!.variants).toEqual([
       { id: "low", settings: { reasoningEffort: "low" } },
       { id: "high", settings: { reasoningEffort: "high" } },
@@ -241,7 +283,13 @@ describe("buildModels", () => {
       "single",
       config,
     )
-    const models = await buildModels("llama-cpp-test", SINGLE_MODELS.data as never[], behavior, config)
+    const { models } = await buildModels(
+      "llama-cpp-test",
+      SINGLE_MODELS.data as never[],
+      behavior,
+      config,
+      config.overrides,
+    )
     expect(models[0]!.limit.context).toBe(16384)
   })
 
@@ -253,7 +301,7 @@ describe("buildModels", () => {
       "generic",
       config,
     )
-    const models = await buildModels("p", modelsList.data as never[], behavior, config)
+    const { models } = await buildModels("p", modelsList.data as never[], behavior, config, config.overrides)
     expect(models[0]!.limit).toEqual({ context: 8192, output: 8192 })
   })
 
@@ -264,7 +312,13 @@ describe("buildModels", () => {
       return undefined
     }, "legacy")
     const config = configFor({ overrides: { "test-model-7b": { maxTokens: 4096, name: "Qwen Test" } } })
-    const models = await buildModels("llama-cpp-test", LLAMA_MODELS.data as never[], behavior, config)
+    const { models } = await buildModels(
+      "llama-cpp-test",
+      LLAMA_MODELS.data as never[],
+      behavior,
+      config,
+      config.overrides,
+    )
     expect(models[0]!.limit.output).toBe(4096)
     expect(models[0]!.name).toBe("Qwen Test")
   })
@@ -282,10 +336,22 @@ describe("buildModels", () => {
       (url) => (url.endsWith("/v1/models") ? { body: modelsList } : undefined),
       "generic",
     )
-    const all = await buildModels("p", modelsList.data as never[], behavior, configFor({ sortBy: "desc" }))
+    const { models: all } = await buildModels(
+      "p",
+      modelsList.data as never[],
+      behavior,
+      configFor({ sortBy: "desc" }),
+      {},
+    )
     expect(all.map((m) => m.id)).toEqual(["zeta-7b", "other-model", "alpha-7b"])
 
-    const filtered = await buildModels("p", modelsList.data as never[], behavior, configFor({ filter: ["-7b"] }))
+    const { models: filtered } = await buildModels(
+      "p",
+      modelsList.data as never[],
+      behavior,
+      configFor({ filter: ["-7b"] }),
+      {},
+    )
     expect(filtered.map((m) => m.id)).toEqual(["alpha-7b", "zeta-7b"])
   })
 
@@ -301,8 +367,23 @@ describe("buildModels", () => {
       (url) => (url.endsWith("/v1/models") ? { body: modelsList } : undefined),
       "generic",
     )
-    const models = await buildModels("p", modelsList.data as never[], behavior, configFor())
+    const { models } = await buildModels("p", modelsList.data as never[], behavior, configFor(), {})
     expect(models.map((m) => m.id)).toEqual(["chat-model"])
+  })
+
+  it("still registers a model with capabilities: null", async () => {
+    // `capabilities: null` must degrade to undetected capabilities, not
+    // throw in isEmbeddingModel and drop the model from the inventory.
+    const modelsList = {
+      object: "list",
+      data: [{ id: "null-caps", object: "model", capabilities: null }],
+    }
+    const behavior = behaviorForRouter(
+      (url) => (url.endsWith("/v1/models") ? { body: modelsList } : undefined),
+      "generic",
+    )
+    const { models } = await buildModels("p", modelsList.data as never[], behavior, configFor(), {})
+    expect(models.map((m) => m.id)).toEqual(["null-caps"])
   })
 })
 
@@ -364,10 +445,10 @@ describe("discoverInto", () => {
     expect(logs.some((l) => l.includes("recovered"))).toBe(true)
   })
 
-  it("degrades via the outer catch when bare /props returns a non-object", async () => {
-    // Coverage gap: discoverInto's last-resort catch. A JSON string body on
-    // bare /props reaches detectMode, where the `in` operator throws on the
-    // primitive — the pass must fail gracefully (logged, inventory kept).
+  it("degrades to generic mode when bare /props returns a non-object", async () => {
+    // A JSON string body on bare /props must not crash mode detection:
+    // props() narrows via asProps, so the pass degrades to generic and
+    // still builds the inventory from the models list.
     const { fetch } = routeFetch((url) => {
       if (url.endsWith("/health")) return { body: { status: "ok" } }
       if (url.endsWith("/v1/models")) return { body: LLAMA_MODELS }
@@ -380,9 +461,11 @@ describe("discoverInto", () => {
     const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
     const logs: string[] = []
 
-    expect(await discoverInto(state, config, client, (m) => logs.push(m))).toBe(false)
-    expect(state.failing).toBe(true)
-    expect(logs.some((m) => m.includes("discovery failed"))).toBe(true)
+    expect(await discoverInto(state, config, client, (m) => logs.push(m))).toBe(true)
+    expect(state.failing).toBe(false)
+    expect(state.mode).toBe("generic")
+    expect(state.models).toHaveLength(1)
+    expect(logs.some((m) => m.includes("discovery failed"))).toBe(false)
   })
 
   it("keeps inventory and mode through a transient /v1/models failure", async () => {
@@ -545,12 +628,15 @@ describe("DiscoveryManager", () => {
   ]
 
   it("keeps provider IDs unique even with duplicate server names", () => {
-    const config = parseConfig({
-      servers: [
-        { url: "http://192.0.2.10:18080", name: "lab" },
-        { url: "http://192.0.2.11:18080", name: "lab" },
-      ],
-    }).config
+    const config = parseConfig(
+      {
+        servers: [
+          { url: "http://192.0.2.10:18080", name: "lab" },
+          { url: "http://192.0.2.11:18080", name: "lab" },
+        ],
+      },
+      {},
+    ).config
     const manager = new DiscoveryManager(config.servers, config)
     const ids = manager.state().map((s) => s.providerID)
     expect(ids).toEqual(["llama-cpp-lab", "llama-cpp-lab-2"])
@@ -567,7 +653,7 @@ describe("DiscoveryManager", () => {
       return undefined
     })
     vi.stubGlobal("fetch", fetch)
-    const config = parseConfig({ servers: twoServers }).config
+    const config = parseConfig({ servers: twoServers }, {}).config
     const manager = new DiscoveryManager(config.servers, config)
     const states = await manager.discoverAll()
     expect(states).toHaveLength(2)
@@ -586,9 +672,13 @@ describe("DiscoveryManager", () => {
       return llamaRouter()(url)
     })
     vi.stubGlobal("fetch", fetch)
-    const config = parseConfig({ servers: twoServers.slice(0, 1) }).config
+    const config = parseConfig({ servers: twoServers.slice(0, 1) }, {}).config
     let changes = 0
-    const manager = new DiscoveryManager(config.servers, config, { onChange: () => changes++ })
+    const manager = new DiscoveryManager(config.servers, config, {
+      onChange: () => {
+        changes++
+      },
+    })
 
     await manager.discoverAll()
     expect(changes).toBe(0) // initial pass does not fire onChange
@@ -606,9 +696,13 @@ describe("DiscoveryManager", () => {
 
   it("does not fire onChange after stop(), even for an in-flight poll", async () => {
     stubServer(llamaRouter())
-    const config = parseConfig({ servers: twoServers.slice(0, 1) }).config
+    const config = parseConfig({ servers: twoServers.slice(0, 1) }, {}).config
     let changes = 0
-    const manager = new DiscoveryManager(config.servers, config, { onChange: () => changes++ })
+    const manager = new DiscoveryManager(config.servers, config, {
+      onChange: () => {
+        changes++
+      },
+    })
     // A stopped manager must stay quiet: a poll that discovers the first
     // inventory reports the change but fires no provider reload.
     manager.stop()
@@ -616,13 +710,133 @@ describe("DiscoveryManager", () => {
     expect(changes).toBe(0)
   })
 
+  it("retries a reload dropped by stop() once the manager is started again", async () => {
+    stubServer(llamaRouter())
+    const config = parseConfig({ servers: twoServers.slice(0, 1) }, {}).config
+    let changes = 0
+    const manager = new DiscoveryManager(config.servers, config, {
+      onChange: () => {
+        changes++
+      },
+    })
+    manager.stop()
+    expect(await manager.poll()).toBe(true) // first inventory, but stopped: no reload
+    expect(changes).toBe(0)
+    manager.start(60_000)
+    try {
+      // Inventory is unchanged (hash already updated), but the pending
+      // reload must fire now that the manager is running again.
+      expect(await manager.poll()).toBe(false)
+      expect(changes).toBe(1)
+    } finally {
+      manager.stop()
+    }
+  })
+
+  it("coalesces concurrent poll() calls into one pass", async () => {
+    const { calls } = stubServer(llamaRouter())
+    const config = parseConfig({ servers: twoServers.slice(0, 1) }, {}).config
+    const manager = new DiscoveryManager(config.servers, config)
+    await manager.discoverAll()
+    calls.length = 0
+
+    const [first, second] = await Promise.all([manager.poll(), manager.poll()])
+
+    expect(first).toBe(second)
+    expect(calls.filter((c) => c.url.endsWith("/health"))).toHaveLength(1)
+    const state = manager.state()[0]!
+    expect(state.refreshedAt).toBeTypeOf("number")
+    expect(state.extra["test-model-7b"]).toMatchObject({
+      status: expect.any(String),
+      contextSource: expect.any(String),
+      reasoning: expect.any(Boolean),
+    })
+  })
+
+  it("fires onChange once for concurrent poll() calls", async () => {
+    stubServer(llamaRouter())
+    const config = parseConfig({ servers: twoServers.slice(0, 1) }, {}).config
+    let changes = 0
+    const manager = new DiscoveryManager(config.servers, config, {
+      onChange: () => {
+        changes++
+      },
+    })
+    await manager.discoverAll()
+
+    await Promise.all([manager.poll(), manager.poll()])
+
+    expect(changes).toBe(0) // identical inventory: no change, no reload
+    // Change the underlying inventory, then poll concurrently again.
+    stubServer((url) => {
+      if (url.endsWith("/health")) return { body: { status: "ok" } }
+      if (url.endsWith("/v1/models")) return { body: { object: "list", data: [{ id: "new-model", object: "model" }] } }
+      if (url.endsWith("/props")) return { body: LLAMA_PROPS }
+      return undefined
+    })
+    await Promise.all([manager.poll(), manager.poll()])
+    expect(changes).toBe(1)
+  })
+
+  it("retries a throwing onChange on the next poll", async () => {
+    stubServer(llamaRouter())
+    const config = parseConfig({ servers: twoServers.slice(0, 1) }, {}).config
+    let attempts = 0
+    const manager = new DiscoveryManager(config.servers, config, {
+      onChange: () => {
+        attempts++
+        if (attempts === 1) throw new Error("boom")
+      },
+    })
+    await manager.discoverAll()
+    stubServer((url) => {
+      if (url.endsWith("/health")) return { body: { status: "ok" } }
+      if (url.endsWith("/v1/models")) return { body: { object: "list", data: [{ id: "new-model", object: "model" }] } }
+      if (url.endsWith("/props")) return { body: LLAMA_PROPS }
+      return undefined
+    })
+
+    await manager.poll() // change discovered, onChange throws
+    expect(attempts).toBe(1)
+    await manager.poll() // identical inventory, but the pending reload retries
+    expect(attempts).toBe(2)
+  })
+
+  it("retries a rejecting async onChange on the next poll", async () => {
+    stubServer(llamaRouter())
+    const config = parseConfig({ servers: twoServers.slice(0, 1) }, {}).config
+    let attempts = 0
+    const manager = new DiscoveryManager(config.servers, config, {
+      onChange: async () => {
+        attempts++
+        if (attempts === 1) throw new Error("async boom")
+      },
+    })
+    await manager.discoverAll()
+    stubServer((url) => {
+      if (url.endsWith("/health")) return { body: { status: "ok" } }
+      if (url.endsWith("/v1/models")) return { body: { object: "list", data: [{ id: "new-model", object: "model" }] } }
+      if (url.endsWith("/props")) return { body: LLAMA_PROPS }
+      return undefined
+    })
+
+    await manager.poll()
+    expect(attempts).toBe(1)
+    await manager.poll()
+    expect(attempts).toBe(2)
+  })
+
   it("start/stop controls the polling loop", async () => {
     vi.useFakeTimers()
     const { fetch } = routeFetch(llamaRouter())
     vi.stubGlobal("fetch", fetch)
-    const config = parseConfig({ servers: twoServers.slice(0, 1) }).config
+    const config = parseConfig({ servers: twoServers.slice(0, 1) }, {}).config
     let changes = 0
-    const manager = new DiscoveryManager(config.servers, config, { onChange: () => changes++ })
+    const manager = new DiscoveryManager(config.servers, config, {
+      onChange: () => {
+        changes++
+      },
+    })
     await manager.discoverAll()
 
     manager.start(1000)
@@ -656,10 +870,13 @@ describe("per-server overrides", () => {
       return undefined
     })
     vi.stubGlobal("fetch", fetch)
-    const config = parseConfig({
-      overrides: { "*": { tools: false } },
-      servers: [{ url: TEST_BASE_URL, name: "test", overrides: { "router-model-8b": { tools: true } } }],
-    }).config
+    const config = parseConfig(
+      {
+        overrides: { "*": { tools: false } },
+        servers: [{ url: TEST_BASE_URL, name: "test", overrides: { "router-model-8b": { tools: true } } }],
+      },
+      {},
+    ).config
     const manager = new DiscoveryManager(config.servers, config)
     await manager.discoverAll()
     const behavior = manager.behaviorFor("llama-cpp-test")
@@ -674,7 +891,7 @@ describe("per-server overrides", () => {
     const modelsList = { object: "list", data: [{ id: "any-model", object: "model" }] }
     const behavior = behaviorForGeneric(modelsList)
     const config = configFor({ overrides: { "*": { name: "Default Name", maxTokens: 2048 } } })
-    const models = await buildModels("p", modelsList.data as never[], behavior, config)
+    const { models } = await buildModels("p", modelsList.data as never[], behavior, config, config.overrides)
     expect(models[0]!.name).toBe("Default Name")
     expect(models[0]!.limit.output).toBe(2048)
   })
@@ -682,10 +899,13 @@ describe("per-server overrides", () => {
   it("merges server overrides field-by-field over global ones", () => {
     // Same model key in both layers: fields compose (server wins per field),
     // so a global contextSize + per-server maxTokens both survive.
-    const config = parseConfig({
-      overrides: { qwen: { contextSize: 65536 } },
-      servers: [{ url: TEST_BASE_URL, overrides: { qwen: { maxTokens: 4096 } } }],
-    }).config
+    const config = parseConfig(
+      {
+        overrides: { qwen: { contextSize: 65536 } },
+        servers: [{ url: TEST_BASE_URL, overrides: { qwen: { maxTokens: 4096 } } }],
+      },
+      {},
+    ).config
     const merged = mergedOverrides(config, config.servers[0]!)
     expect(merged["qwen"]).toEqual({ contextSize: 65536, maxTokens: 4096 })
   })
@@ -707,7 +927,11 @@ function behaviorForGeneric(modelsList: unknown) {
 // applyState
 // ---------------------------------------------------------------------------
 
-const editor = (existing: Record<string, unknown> = {}): ProviderEditorLike & { added: unknown[] } => {
+const editor = (
+  existing: Record<string, { models: unknown } | undefined> = {},
+): ProviderEditorLike & {
+  added: unknown[]
+} => {
   const added: unknown[] = []
   return {
     added,

@@ -271,6 +271,21 @@ export function timeoutError(): Error {
 export const TEST_BASE_URL = "http://192.0.2.10:18080"
 
 /**
+ * Static router-server routes shared by the router mocks in this file and
+ * the e2e sanity mock: `/health`, bare `/props`, and `/v1/models`. Each
+ * mock keeps its own load/unload state model and per-model `/props`
+ * handling local; only these state-free replies are shared. Returns
+ * `undefined` for any other route so the caller falls through.
+ */
+export function routerStaticRoutes(url: string, method: string): MockReply | undefined {
+  if (method !== "GET") return undefined
+  if (url.endsWith("/health")) return { body: { status: "ok" } }
+  if (url.endsWith("/props")) return { body: ROUTER_PROPS }
+  if (url.endsWith("/v1/models")) return { body: ROUTER_MODELS }
+  return undefined
+}
+
+/**
  * Stateful router server mock shared by the tool and lifecycle tests (the
  * duplication here previously drifted between files). POST /models/load flips
  * `state.loaded` — but ONLY on success (`postLoad: false` simulates a failing
@@ -289,9 +304,8 @@ export function routerServer(state: { loaded: boolean; postLoad?: boolean } = { 
       state.loaded = false
       return { body: { success: true } }
     }
-    if (url.endsWith("/health")) return { body: { status: "ok" } }
-    if (url.endsWith("/props")) return { body: ROUTER_PROPS }
-    if (url.endsWith("/v1/models")) return { body: ROUTER_MODELS }
+    const staticReply = routerStaticRoutes(url, method)
+    if (staticReply) return staticReply
     if (url.includes("/props?model=")) {
       const id = decodeURIComponent(new URL(url).searchParams.get("model") ?? "")
       return state.loaded && id === "router-model-8b" ? { body: PROPS_LOADED } : { status: 404, body: PROPS_NOT_SERVED }
@@ -312,12 +326,19 @@ export function makeDeps(
   config: PluginConfig,
   log?: (message: string) => void,
 ): LifecycleDeps {
-  return { manager, config, log: log ?? (() => {}), inflight: new Map(), loadFailures: new Map() }
+  return {
+    manager,
+    autoloadOnSelect: config.autoloadOnSelect,
+    autoloadOnMessage: config.autoloadOnMessage,
+    log: log ?? (() => {}),
+    inflight: new Map(),
+    loadFailures: new Map(),
+  }
 }
 
 /** Standard test config: one explicit server at TEST_BASE_URL, plus options. */
 export const configFor = (options: Record<string, unknown> = {}): PluginConfig =>
-  parseConfig({ servers: [{ url: TEST_BASE_URL, name: "test" }], ...options }).config
+  parseConfig({ servers: [{ url: TEST_BASE_URL, name: "test" }], ...options }, {}).config
 
 /**
  * Stateful router mock with a deterministic SLOW load: per-model /props
@@ -333,9 +354,8 @@ export function slowLoadRouter(opts: { slowPolls: number }) {
       postDone = true
       return { body: { success: true } }
     }
-    if (url.endsWith("/health")) return { body: { status: "ok" } }
-    if (url.endsWith("/props")) return { body: ROUTER_PROPS }
-    if (url.endsWith("/v1/models")) return { body: ROUTER_MODELS }
+    const staticReply = routerStaticRoutes(url, method)
+    if (staticReply) return staticReply
     if (url.includes("/props?model=")) {
       if (!postDone) return { status: 404, body: PROPS_NOT_SERVED }
       polls += 1

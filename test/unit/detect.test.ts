@@ -47,6 +47,11 @@ describe("detectMode", () => {
     expect(detectMode({ model_path: "/models/test.gguf" }, [])).toBe("single")
   })
 
+  it("detects single when max_model_len is 0 (not reported)", () => {
+    expect(detectMode(LLAMA_PROPS, [{ id: "m", max_model_len: 0 }] as never[])).toBe("single")
+    expect(detectMode(LLAMA_PROPS, [{ id: "m", max_model_len: -1 }] as never[])).toBe("single")
+  })
+
   it("detects legacy via the pre-build_info model_path shape with max_model_len", () => {
     expect(detectMode({ model_path: "/models/test.gguf" }, data(IK_LEGACY_MODELS))).toBe("legacy")
   })
@@ -79,6 +84,36 @@ describe("probeServer", () => {
     expect(result).toMatchObject({ mode: "legacy", health: "ok" })
     expect(result.models).toHaveLength(1)
     expect(result.props?.build_info).toBe("test-build 0.0.0")
+  })
+
+  it("treats an empty /props body as a props failure (mode retention)", async () => {
+    // A proxy answering 200 + `{}` carries no discriminator; discovery must
+    // retain the known mode instead of flipping to generic on that pass.
+    const client = stub((url) => {
+      if (url.endsWith("/health")) return { body: HEALTH_OK }
+      if (url.endsWith("/v1/models")) return { body: LLAMA_MODELS }
+      if (url.endsWith("/props")) return { body: {} }
+      return undefined
+    })
+    const result = await probeServer(client)
+    expect(result.propsFailed).toBe(true)
+    expect(result.models).toHaveLength(1)
+  })
+
+  it("treats a 200 /props with an error body as a props failure (mode retention)", async () => {
+    // A 200 carrying `{error: ...}` is a failed answer (asProps passes any
+    // JSON object through), not a mode signal: discovery must retain the
+    // known mode instead of flipping to generic on that pass.
+    const client = stub((url) => {
+      if (url.endsWith("/health")) return { body: HEALTH_OK }
+      if (url.endsWith("/v1/models")) return { body: LLAMA_MODELS }
+      if (url.endsWith("/props")) return { body: { error: { code: 400, message: "model is not loaded" } } }
+      return undefined
+    })
+    const result = await probeServer(client)
+    expect(result.propsFailed).toBe(true)
+    expect(result.props?.error?.message).toBe("model is not loaded")
+    expect(result.models).toHaveLength(1)
   })
 
   it("tolerates a missing /props endpoint (generic mode, models still probed)", async () => {
@@ -138,6 +173,41 @@ describe("probeServer", () => {
     const result = await probeServer(client)
     expect(result.health).toBe("ok")
     expect(result.modelsFailed).toBe(false)
+    expect(result.propsFailed).toBe(true)
+  })
+
+  it("tolerates a /health 503 (no model loaded) when models and props work", async () => {
+    // llama.cpp answers 503 for "no model loaded / loading" (e.g. a
+    // single server started with --no-load): dropping the server here
+    // would deadlock autoload, since the model could never be selected
+    // to trigger a load. The content endpoints must decide instead.
+    const client = stub((url) => {
+      if (url.endsWith("/health")) return { status: 503, body: { error: { message: "model is not loaded" } } }
+      if (url.endsWith("/v1/models")) return { body: LLAMA_MODELS }
+      if (url.endsWith("/props")) return { body: LLAMA_PROPS }
+      return undefined
+    })
+    const result = await probeServer(client)
+    expect(result.health).toBe("ok")
+    expect(result.mode).toBe("legacy")
+    expect(result.models).toHaveLength(1)
+    expect(result.modelsFailed).toBe(false)
+    expect(result.propsFailed).toBe(false)
+  })
+
+  it("downgrades health when /health answers 503 and both content endpoints fail", async () => {
+    // Same both-endpoints-failed downgrade as the 404 case: with a 503
+    // health answer, the content endpoints are the only signal, and
+    // both failing means the server is effectively down.
+    const client = stub((url) => {
+      if (url.endsWith("/health")) return { status: 503, body: { error: { message: "model is not loaded" } } }
+      if (url.endsWith("/v1/models")) return { status: 500, body: { error: { message: "boom" } } }
+      if (url.endsWith("/props")) return { status: 500, body: { error: { message: "boom" } } }
+      return undefined
+    })
+    const result = await probeServer(client)
+    expect(result.health).toBe("unreachable")
+    expect(result.modelsFailed).toBe(true)
     expect(result.propsFailed).toBe(true)
   })
 

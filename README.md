@@ -11,10 +11,31 @@ A feature port of [pi-llama-cpp](https://github.com/gsanhueza/pi-llama-cpp) to t
 - **Context size detection** — resolves the runtime context window from the values the server reports (`max_model_len`, `n_ctx`, router CLI args, …), with a per-model override and a config fallback. Drives OpenCode's compaction and the automatic output-token cap.
 - **Multimodal detection** — reads input modalities (`text`/`image`/`video`/`audio`); OpenCode strips unsupported media per model, so a text-only model never receives images.
 - **Tool support detection** — reports per-model tool support from the server's capability flags.
-- **Reasoning** — exposes reasoning effort levels as model variants (sent as `reasoning_effort`), narrowed to the levels the server reports; non-reasoning models get thinking disabled. Reasoning is only advertised where the server shape (or its reported capabilities) supports it.
-- **Auto-load** — loads a model when it is selected and guarantees it is loaded before a request dispatches; deduplicated, bounded waits, and mode-gated (generic/swap-peer models are never auto-loaded).
+- **Reasoning** — exposes reasoning effort levels as model variants (sent as `reasoning_effort`), narrowed to the levels the server reports; non-reasoning models get thinking disabled. When the server reports no reasoning capability, llama.cpp-family servers default to advertising reasoning (pi-parity guess) while generic (unknown-shape) servers default to not advertising it; a reported capability or an override always wins over the default.
+- **Auto-load** — loads a model when it is selected and waits for the load before a request dispatches; failures are logged and the request proceeds. Deduplicated, bounded waits, and mode-gated (generic/swap-peer models are never auto-loaded).
 - **`llama_models` tool** — agent-driven list/load/unload with live status.
+- **Commands** — `/llama-refresh` re-probes every server and refreshes the model inventory on demand; `/llama-diag` waits for a discovery poll (coalescing with an in-flight pass) and shows a diagnostics report built purely from the resulting state (health, mode, per-model fields with the source each value came from — endpoint, override, or fallback) in a UI dialog, without involving the model.
 - **Flexible configuration** — per-server URLs, API keys, custom headers (with `$ENV`, `${ENV}`, `!command`, `$$`/`$!` secret resolution), per-model and per-server overrides, filter/sort, polling intervals, and timeouts.
+
+## Installation
+
+Plugin is not published, pull using git or download zip snapshot.
+
+Add plugin in opencode.json:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "/path/to/opencode-plugin-llama-cpp",
+      "options": {
+        "servers": [{ "name": "llama.cpp", "url": "http://127.0.0.1:8080" }]
+      }
+    }
+  ]
+}
+```
 
 ### Server modes
 
@@ -26,15 +47,7 @@ A feature port of [pi-llama-cpp](https://github.com/gsanhueza/pi-llama-cpp) to t
 | llama-swap | `/props` `src: "llama-swap"`                 | load/unload local, peers unmanaged | `/running` + `/v1/models`       |
 | generic    | anything else                                | none (read-only)                   | unmanaged                       |
 
-`/health` is probed first, but a `404` there only means the endpoint is absent — discovery continues via `/v1/models` + `/props`, so a working server is never dropped for lacking a health route. Only `401/403`, timeouts, and network failures short-circuit a server.
-
-## Install
-
-```bash
-opencode plugin add opencode-plugin-llama-cpp
-```
-
-For a local checkout or pre-publish build, point `plugins[].package` at the directory and configure it under `options` (see below).
+`/health` is probed first, but a `404` there only means the endpoint is absent — discovery continues via `/v1/models` + `/props`, so a working server is never dropped for lacking a health route. Any other `/health` failure (including a `500`) short-circuits that pass; `401/403` marks the server unauthorized, timeouts and network failures mark it unreachable/timeout, and the last-known-good inventory is kept either way.
 
 ## Configuration
 
@@ -100,7 +113,7 @@ Parameter reference:
 
 > **Security note**: `!command` secrets run a shell command (10 s timeout) synchronously at plugin setup — many such secrets slow startup proportionally. Use them only for values from your own trusted config; the plugin runs whatever `opencode.json` tells it to.
 
-An explicit `servers` list (even an empty one) is authoritative: the implicit `127.0.0.1:8080` probe only runs when the option is absent entirely, so a misconfigured list never silently probes an unrelated server. Every optional field falls back to its default with a logged warning — a typo can never switch the whole integration off.
+An explicit `servers` list (even an empty one) is authoritative: the implicit `127.0.0.1:8080` probe only runs when the option is absent entirely, so a misconfigured list never silently probes an unrelated server. A `null` `servers` value (a JSON mistake, not an explicit empty list) warns and falls through to the default probe instead. Every optional field falls back to its default with a logged warning — a typo can never switch the whole integration off.
 
 ### Overrides
 
@@ -143,10 +156,12 @@ npm run validate # typecheck + lint + format + unit tests
 npm test # unit suite (mock-only, network-free)
 npm run test:e2e # e2e suite (real server, or sanity mock)
 npm run verify -- http://localhost:8080 # whole-plugin check against a real server
+npm run dist # distributable zip (runtime files only — no node_modules)
 ```
 
 - **Unit tests** (`test/unit/`) are mock-only: `fetch` is replaced by a thrower in a setup file, so a test that forgets to stub it fails instead of touching a network.
 - **E2E tests** (`test/e2e/`) are the only suite allowed to use a real server (see below). They run serially against the shared server.
+- The GUI half (`gui-experimental/`) is experimental and untested — it is not covered by the test suites or typecheck, and its runtime behavior may change without notice. The `tui.tsx` / `rpc.ts` halves are likewise untested.
 
 ### Test server URL (`LLAMA_E2E_URL`)
 
@@ -170,6 +185,12 @@ LLAMA_SERVER_URL=http://localhost:8080 npm run verify
 ```
 
 It exits non-zero if any function errored.
+
+### Packaging (`npm run dist`)
+
+`scripts/dist.ts` builds a distributable zip of the plugin's **runtime files only** — everything in `package.json`'s `files` (`src/`, `tui.tsx`, `rpc.ts`, `gui-experimental/`), plus `package.json` and (when present) `README.md` / `LICENSE.md` — into `dist/opencode-plugin-llama-cpp.zip`, or an explicit path via `node scripts/dist.ts /path/out.zip`. It runs on Node alone (the zip is written in-process with the `fflate` devDependency — no Bun, no system `zip` binary), with a pinned entry timestamp so the archive is byte-identical across runs and platforms. Development-only files (`node_modules/`, `test/`, `scripts/`, dev configs) are excluded.
+
+The plugin has no runtime dependencies outside the OpenCode host: the server half imports only `effect`, `@opencode/plugin`, and `@opencode/schema` (host-injected) plus node builtins, and the TUI half uses the host TUI's `@opentui/solid` + `solid-js`. So the archive is self-contained: unpack it on the target machine, point `plugins[].package` at the directory (see Install), and no `npm install` is needed.
 
 ## License
 

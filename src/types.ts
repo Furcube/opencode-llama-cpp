@@ -1,33 +1,22 @@
-/**
- * Shared types for plugin configuration and resolved state.
- *
- * Raw inputs come from the plugin's `plugins` entry in opencode.json
- * (`ctx.options`) and environment variables; resolved values are what the
- * discovery and lifecycle layers consume.
- */
+/** Plugin configuration types: raw inputs (`ctx.options`, env) and resolved values consumed by discovery/lifecycle. */
 
 /** Per-server configuration as written in the plugin options (raw, unresolved). */
 export interface ServerConfigInput {
   /** Server URL. May hold several URLs separated by `;`. */
   url: string
-  /** Display name; also used as the provider ID suffix. Defaults to `server-<n>`. */
+  /** Display name / provider ID suffix; default by source: `server-<n>`, `env-<n>`, or `default`. */
   name?: string
   /** API key. Supports `$ENV`, `${ENV}`, `!command`, and `$$`/`$!` escapes. */
   apiKey?: string
   /** Extra HTTP headers sent with every request to this server. Values support the same syntax as `apiKey`. */
   headers?: Record<string, string>
-  /**
-   * Per-model overrides for models discovered on THIS server; they take
-   * precedence over the global `overrides` for the same key. The special
-   * key `"*"` acts as a server-wide default (applied when nothing more
-   * specific matches).
-   */
+  /** Per-model overrides for this server (win per field over global); `"*"` is the least-specific base layer. */
   overrides?: Record<string, ModelOverride>
 }
 
 /** A server whose URL and secrets are resolved and validated. */
 export interface ServerConfig {
-  /** Normalized URL: trimmed, trailing slashes stripped. */
+  /** Normalized URL: trimmed, trailing slashes and trailing `/v1` segments stripped. */
   url: string
   /** Display name / provider ID suffix. */
   name: string
@@ -35,20 +24,15 @@ export interface ServerConfig {
   apiKey?: string
   /** Resolved headers; values that could not be resolved are dropped with a warning. */
   headers: Record<string, string>
-  /** Per-server model overrides; `"*"` is the server-wide default key. */
+  /** Per-server model overrides; `"*"` is the least-specific base layer. */
   overrides: Record<string, ModelOverride>
   /** True when the URL came from explicit configuration (options or env); false for the default probe. */
   explicit: boolean
 }
 
 /**
- * Per-model overrides, keyed by model ID. The special key `"*"` acts as a
- * default applied when no key matches a model ID.
- *
- * Semantics: `contextSize`, `tools`, `vision` and `reasoning` are DEFAULTS —
- * they apply only when server detection reported no value for the field;
- * detected values always win. `maxTokens` and `name` are pure user settings
- * (nothing is detected for them) and always apply.
+ * Per-model overrides, keyed by model ID; `"*"` is the least-specific base layer, always merged field-by-field.
+ * `contextSize`/`tools`/`vision`/`reasoning` are DEFAULTS (detected values win); `maxTokens`/`name` always apply.
  */
 export interface ModelOverride {
   /** Default context window in tokens when no server endpoint reports one. */
@@ -109,16 +93,10 @@ export interface PluginConfig {
   overrides: Record<string, ModelOverride>
 }
 
-/**
- * Result of parsing plugin options.
- *
- * `config` is always usable: server-resolution failures are the only fatal
- * problems (`errors` — the plugin stays inactive); every optional scalar and
- * override field falls back to its default and is reported in `warnings`.
- */
+/** Parse result. Only a non-array `servers` is fatal (`errors`); other problems are warnings with defaults. Check `errors.length === 0` before using `config`. */
 export interface ParseResult {
   config: PluginConfig
-  /** Fatal problems: servers could not be resolved (the plugin stays inactive). */
+  /** Fatal problems: `servers` was not an array (the plugin stays inactive). */
   errors: string[]
   /** Non-fatal problems: invalid values fell back to defaults (invalid URLs
    * dropped, unresolvable secrets, invalid scalars/overrides). */
