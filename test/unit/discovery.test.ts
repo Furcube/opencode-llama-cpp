@@ -237,6 +237,17 @@ describe("buildModels", () => {
     expect(extra["silent-model"]!.toolsSource).toBe("unknown")
   })
 
+  it("carries /props total_slots into extra as slot capacity", async () => {
+    const behavior = behaviorForRouter((url) => {
+      if (url.includes("/props?model=")) return { body: LLAMA_PROPS }
+      if (url.endsWith("/v1/models")) return { body: LLAMA_MODELS }
+      return undefined
+    }, "legacy")
+    const { extra } = await buildModels("p", LLAMA_MODELS.data as never[], behavior, configFor(), {})
+    expect(extra["test-model-7b"]!.slots).toBe(4)
+    expect(extra["test-model-7b"]!.slotsSource).toBe("props.total_slots")
+  })
+
   it("skips the thinking-disabled body on generic servers", async () => {
     // Generic (unknown-shape) servers get neither variants nor the
     // llama.cpp-specific chat template kwargs.

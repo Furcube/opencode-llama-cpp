@@ -89,7 +89,7 @@ function section(title: string): void {
 // Resolve the required server URL.
 // OPENCODE_LLAMA_SERVERS is `;`-separated (as parseConfig reads it); take the first non-empty segment.
 const url =
-  process.argv[2] ??
+  (process.argv[2]?.trim() ? process.argv[2] : undefined) ??
   (process.env.LLAMA_SERVER_URL?.trim() || undefined) ??
   process.env.OPENCODE_LLAMA_SERVERS?.split(";")
     .map((segment) => segment.trim())
@@ -203,6 +203,12 @@ for (const def of state.models) {
     return typeof value === "boolean" || value === undefined
       ? { status: "ok", detail: String(value) }
       : { status: "error", detail: `unexpected toolsSupported: ${String(value)}` }
+  })
+  await run(`    ${modelID} · slots`, async () => {
+    const value = await behavior.slots(modelID)
+    return typeof value === "number" || value === undefined
+      ? { status: "ok", detail: String(value) }
+      : { status: "error", detail: `unexpected slots: ${String(value)}` }
   })
   await run(`    ${modelID} · isPeerModel`, async () => {
     const value = await isPeerModel(client, modelID)

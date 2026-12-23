@@ -9,6 +9,6 @@
  */
 import { installSanityMockServer } from "./mock-server"
 
-if (!process.env.LLAMA_E2E_URL) {
+if (!process.env.LLAMA_E2E_URL?.trim()) {
   installSanityMockServer()
 }

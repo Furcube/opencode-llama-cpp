@@ -285,22 +285,44 @@ export function routerStaticRoutes(url: string, method: string): MockReply | und
   return undefined
 }
 
+/** The single model whose load state `routerServer`/`slowLoadRouter` track (their `/props` handlers only ever report it loaded). */
+const SERVED_ROUTER_MODEL = "router-model-8b"
+
+/** Extract the model id from a lifecycle POST body (`{ model }`); `undefined` when missing/unparseable. */
+function modelFromInit(init: RequestInit): string | undefined {
+  if (typeof init.body !== "string") return undefined
+  try {
+    const parsed = JSON.parse(init.body) as { model?: unknown }
+    return typeof parsed.model === "string" ? parsed.model : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /**
- * Stateful router server mock shared by the tool and lifecycle tests (the
- * duplication here previously drifted between files). POST /models/load flips
- * `state.loaded` — but ONLY on success (`postLoad: false` simulates a failing
- * POST and leaves the model unloaded); POST /models/unload clears it. Per-
+ * Stateful router server mock shared by the tool, lifecycle, commands, and
+ * diagnostics tests. POST /models/load flips `state.loaded` — but ONLY on
+ * success (`postLoad: false` simulates a failing POST and leaves the model
+ * unloaded) and ONLY when the body's model id is the served
+ * `router-model-8b` (a missing/unknown id returns 404 without flipping);
+ * POST /models/unload likewise clears it only for the served model. Per-
  * model /props reflect the state. Stubs global fetch; returns the request
  * log and the shared state.
  */
 export function routerServer(state: { loaded: boolean; postLoad?: boolean } = { loaded: false }) {
-  const { fetch, calls } = routeFetch((url, method) => {
+  const { fetch, calls } = routeFetch((url, method, init) => {
     if (method === "POST" && url.endsWith("/models/load")) {
       if (state.postLoad === false) return { status: 500, body: { error: { message: "no route" } } }
+      if (modelFromInit(init) !== SERVED_ROUTER_MODEL) {
+        return { status: 404, body: { error: { message: "unknown model" } } }
+      }
       state.loaded = true
       return { body: { success: true } }
     }
     if (method === "POST" && url.endsWith("/models/unload")) {
+      if (modelFromInit(init) !== SERVED_ROUTER_MODEL) {
+        return { status: 404, body: { error: { message: "unknown model" } } }
+      }
       state.loaded = false
       return { body: { success: true } }
     }
@@ -308,7 +330,9 @@ export function routerServer(state: { loaded: boolean; postLoad?: boolean } = { 
     if (staticReply) return staticReply
     if (url.includes("/props?model=")) {
       const id = decodeURIComponent(new URL(url).searchParams.get("model") ?? "")
-      return state.loaded && id === "router-model-8b" ? { body: PROPS_LOADED } : { status: 404, body: PROPS_NOT_SERVED }
+      return state.loaded && id === SERVED_ROUTER_MODEL
+        ? { body: PROPS_LOADED }
+        : { status: 404, body: PROPS_NOT_SERVED }
     }
     return undefined
   })
@@ -317,9 +341,9 @@ export function routerServer(state: { loaded: boolean; postLoad?: boolean } = { 
 }
 
 /**
- * LifecycleDeps with the standard per-test maps. The deps literal was
- * duplicated across ~20 test sites (and every field addition had to touch
- * all of them); this is the single construction point.
+ * LifecycleDeps with the standard per-test maps. The test suite's many
+ * call sites share this single construction point (production and
+ * `verify-server.ts` build their own deps).
  */
 export function makeDeps(
   manager: DiscoveryManager,
@@ -343,14 +367,19 @@ export const configFor = (options: Record<string, unknown> = {}): PluginConfig =
 /**
  * Stateful router mock with a deterministic SLOW load: per-model /props
  * answer 404 until the load POST lands, then 503 (loading) for the first
- * `slowPolls` polls, then PROPS_LOADED. Stubs global fetch; returns the
- * request log and a `getPolls` accessor (tests that assert the poll count).
+ * `slowPolls` polls, then PROPS_LOADED. Only a load POST for the served
+ * `router-model-8b` counts (a missing/unknown id returns 404 and leaves
+ * the load unstarted). Stubs global fetch; returns the request log and a
+ * `getPolls` accessor (tests that assert the poll count).
  */
 export function slowLoadRouter(opts: { slowPolls: number }) {
   let polls = 0
   let postDone = false
-  const { fetch, calls } = routeFetch((url, method) => {
+  const { fetch, calls } = routeFetch((url, method, init) => {
     if (method === "POST" && url.endsWith("/models/load")) {
+      if (modelFromInit(init) !== SERVED_ROUTER_MODEL) {
+        return { status: 404, body: { error: { message: "unknown model" } } }
+      }
       postDone = true
       return { body: { success: true } }
     }

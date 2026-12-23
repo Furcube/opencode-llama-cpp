@@ -1,7 +1,7 @@
 import type { Model } from "@opencode/schema/model"
 import type { Provider } from "@opencode/schema/provider"
 import { errorMessage, LlamaApiClient } from "./api/client.ts"
-import { MODEL_PROBE_CONCURRENCY } from "./constants.ts"
+import { ENDPOINT_PREFIX, MODEL_PROBE_CONCURRENCY } from "./constants.ts"
 import type { ModelEntry } from "./api/endpoints.ts"
 import { effortVariants, nonReasoningBody } from "./reasoning.ts"
 import {
@@ -41,6 +41,9 @@ export interface ModelExtra {
   levelsSource: string
   outputCapSource: "override.maxTokens" | "config.maxOutputTokens"
   nameOverride: boolean
+  /** Parallel-slot capacity from `/props` `total_slots`, or the router preset `--parallel`; `undefined` when unreported. */
+  slots: number | undefined
+  slotsSource: string
 }
 
 /** Mutable discovery state for one server. */
@@ -78,7 +81,7 @@ export function providerIdFor(name: string): string {
 /** OpenAI-compatible base URL for a server (always carries `/v1`). */
 export function baseURLFor(url: string): string {
   // Shared normalizer so provider/client base URLs never drift (`http://h//v1` → `http://h/v1`).
-  return `${normalizeServerUrl(url)}/v1`
+  return `${normalizeServerUrl(url)}${ENDPOINT_PREFIX}`
 }
 
 /** Build the provider record for a server (settings follow local.ts). */
@@ -192,6 +195,8 @@ export async function buildModels(
             levelsSource: res.reasoningLevels.source,
             outputCapSource: override?.maxTokens !== undefined ? "override.maxTokens" : "config.maxOutputTokens",
             nameOverride: override?.name !== undefined,
+            slots: res.slots.value,
+            slotsSource: res.slots.source,
           },
         }
       } catch {

@@ -10,6 +10,7 @@ const parse = (options: unknown, env: NodeJS.ProcessEnv = {}) => parseConfig(opt
 const expectDefaults = (config: PluginConfig) => {
   expect(config.autoloadOnSelect).toBe(DEFAULTS.autoloadOnSelect)
   expect(config.autoloadOnMessage).toBe(DEFAULTS.autoloadOnMessage)
+  expect(config.subagentSlotGuidance).toBe(DEFAULTS.subagentSlotGuidance)
   expect(config.sortBy).toBe(DEFAULTS.sortBy)
   expect(config.filter).toEqual([])
   expect(config.pollIntervalMs).toBe(DEFAULTS.pollIntervalMs)
@@ -332,9 +333,38 @@ describe("parseConfig — secrets", () => {
     expect(config.servers[0]!.headers).toEqual({})
     expect(warnings.filter((w) => w.includes("ignored non-string or empty"))).toHaveLength(3)
   })
+
+  it("drops header values containing control characters", () => {
+    const { config, warnings } = parse({
+      servers: [{ url: "http://a:1", headers: { "X-Bad": "line1\nline2", "X-Ok": "value" } }],
+    })
+    expect(config.servers[0]!.headers).toEqual({ "X-Ok": "value" })
+    expect(warnings.some((w) => w.includes("header 'X-Bad'") && w.includes("control characters"))).toBe(true)
+  })
+
+  it("drops apiKeys containing control characters", () => {
+    const { config, warnings } = parse({
+      servers: [{ url: "http://a:1", apiKey: "sk-\x01secret" }],
+    })
+    expect(config.servers[0]!.apiKey).toBeUndefined()
+    expect(warnings.some((w) => w.includes("apiKey") && w.includes("control characters"))).toBe(true)
+  })
 })
 
 describe("parseConfig — scalar options", () => {
+  it("disables subagent slot guidance when configured", () => {
+    const { config, errors, warnings } = parse({ subagentSlotGuidance: false })
+    expect(errors).toEqual([])
+    expect(warnings).toEqual([])
+    expect(config.subagentSlotGuidance).toBe(false)
+  })
+
+  it("warns and keeps the default when subagentSlotGuidance is not a boolean", () => {
+    const { config, warnings } = parse({ subagentSlotGuidance: "yes" })
+    expect(warnings).toContain("options.subagentSlotGuidance must be a boolean")
+    expect(config.subagentSlotGuidance).toBe(DEFAULTS.subagentSlotGuidance)
+  })
+
   it("applies configured values", () => {
     const { config, errors } = parse({
       autoloadOnSelect: false,
@@ -410,6 +440,20 @@ describe("parseConfig — scalar options", () => {
     const { config, warnings } = parse({ loadPollTimeoutMs: 1000, requestTimeoutMs: 100 })
     expect(config.loadPollTimeoutMs).toBe(1000)
     expect(config.requestTimeoutMs).toBe(100)
+    expect(warnings).toEqual([])
+  })
+
+  it("clamps interval/timeout values above 2^31 - 1 with a warning", () => {
+    const { config, warnings } = parse({ pollIntervalMs: 2_147_483_648, requestTimeoutMs: 9_999_999_999 })
+    expect(config.pollIntervalMs).toBe(2_147_483_647)
+    expect(config.requestTimeoutMs).toBe(2_147_483_647)
+    expect(warnings.some((w) => w.includes("pollIntervalMs=2147483648") && w.includes("maximum"))).toBe(true)
+    expect(warnings.some((w) => w.includes("requestTimeoutMs=9999999999") && w.includes("maximum"))).toBe(true)
+  })
+
+  it("leaves values at the timer maximum untouched", () => {
+    const { config, warnings } = parse({ pollIntervalMs: 2_147_483_647 })
+    expect(config.pollIntervalMs).toBe(2_147_483_647)
     expect(warnings).toEqual([])
   })
 })

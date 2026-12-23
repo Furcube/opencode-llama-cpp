@@ -1,4 +1,4 @@
-/** Worker-pool map with bounded concurrency; results keep input order, rejections propagate. */
+/** Worker-pool map with bounded concurrency; results keep input order, rejections propagate. `undefined` items (sparse-array holes) are skipped: `fn` is not called for them and their slot stays `undefined`. */
 export async function mapWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,

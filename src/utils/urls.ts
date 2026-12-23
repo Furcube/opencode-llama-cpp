@@ -7,7 +7,9 @@ export function normalize(raw: string): string {
 
 /**
  * Single normalizer for client and provider base URLs: trim, strip trailing
- * slashes, then repeated trailing `/v1` segments (and slashes left behind).
+ * slashes, then repeated trailing `/v1` segments (matched case-insensitively,
+ * and slashes left behind). Unparseable input falls through unchanged apart
+ * from the trim/trailing-slash normalization above.
  */
 export function normalizeServerUrl(raw: string): string {
   const url = normalize(raw)

@@ -10,10 +10,20 @@
  * fetch) — SANITY_URL is a TEST-NET-1 host (RFC 5737, guaranteed unroutable).
  */
 import { vi } from "vitest"
-import { PROPS_LOADED, PROPS_NOT_SERVED, TEST_BASE_URL, routeFetch, routerStaticRoutes } from "../unit/fixtures"
+import {
+  PROPS_LOADED,
+  PROPS_NOT_SERVED,
+  ROUTER_MODELS,
+  TEST_BASE_URL,
+  routeFetch,
+  routerStaticRoutes,
+} from "../unit/fixtures"
 
 /** TEST-NET-1 URL the sanity mock intercepts (value is arbitrary). */
 export const SANITY_URL = TEST_BASE_URL
+
+/** Model ids the sanity mock serves (from the shared router models fixture). */
+const KNOWN_MODEL_IDS = new Set<string>(ROUTER_MODELS.data.map((model) => model.id))
 
 interface LoadUnloadBody {
   model?: string
@@ -38,12 +48,18 @@ export function installSanityMockServer() {
   const { fetch, calls } = routeFetch((url, method, init) => {
     if (method === "POST" && url.endsWith("/models/load")) {
       const modelID = modelFromInit(init)
-      if (modelID) loaded.add(modelID)
+      if (!modelID || !KNOWN_MODEL_IDS.has(modelID)) {
+        return { status: 404, body: { error: { message: `unknown model '${modelID ?? ""}'` } } }
+      }
+      loaded.add(modelID)
       return { body: { success: true } }
     }
     if (method === "POST" && url.endsWith("/models/unload")) {
       const modelID = modelFromInit(init)
-      if (modelID) loaded.delete(modelID)
+      if (!modelID || !KNOWN_MODEL_IDS.has(modelID)) {
+        return { status: 404, body: { error: { message: `unknown model '${modelID ?? ""}'` } } }
+      }
+      loaded.delete(modelID)
       return { body: { success: true } }
     }
     const staticReply = routerStaticRoutes(url, method)

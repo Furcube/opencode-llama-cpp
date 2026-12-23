@@ -1197,6 +1197,24 @@ describe("lifecycle — llama.cpp family", () => {
     expect(calls.some((c) => c.method === "POST")).toBe(false)
   })
 
+  it("router: proceeds with unload when the pre-check status is unknown", async () => {
+    // Transient /props failure (network error) maps to "unknown", which says
+    // nothing about residency — the unload POST must still be issued, and
+    // polling then sees the model gone.
+    let propsCalls = 0
+    const { behavior, calls } = setup("router", {
+      props: ROUTER_PROPS,
+      modelProps: () => {
+        propsCalls += 1
+        return propsCalls === 1 ? networkError() : { status: 404, body: PROPS_NOT_SERVED }
+      },
+      post: { "/models/unload": { body: {} } },
+    })
+    await expect(behavior.unload("router-model-8b")).resolves.toBeUndefined()
+    expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/models/unload"))).toBe(true)
+    expect(propsCalls).toBeGreaterThanOrEqual(2)
+  })
+
   it("router: succeeds when an unload POST failure re-checks as unloaded (409 race)", async () => {
     // Pre-check: loaded. POST: 409 (a concurrent unload won). Re-check:
     // unloaded — the model is already gone, so this must resolve, not throw.
@@ -1991,6 +2009,115 @@ describe("diagnostics — provenance", () => {
     const diag = await behavior.resolveModel("foreign-model")
     expect(diag.contextSize).toEqual({ value: 128_000, source: "defaultContextSize" })
     expect(diag.reasoning).toEqual({ value: false, source: "generic default" })
+  })
+})
+
+describe("slots — parallel capacity", () => {
+  it("reports total_slots from per-model /props", async () => {
+    const { behavior } = setup("legacy", {
+      models: LLAMA_MODELS,
+      modelProps: () => LLAMA_PROPS,
+    })
+    expect(await behavior.slots("test-model-7b")).toBe(4)
+    expect((await behavior.resolveModel("test-model-7b")).slots).toEqual({
+      value: 4,
+      source: "props.total_slots",
+    })
+  })
+
+  it("is unknown when /props reports no total_slots", async () => {
+    const { behavior } = setup("single", {
+      models: SINGLE_MODELS,
+      modelProps: () => SINGLE_PROPS,
+    })
+    expect((await behavior.resolveModel("test-model-7b")).slots).toEqual({ value: undefined, source: "unknown" })
+  })
+
+  it("is unknown (not zero) when the model is not loaded", async () => {
+    const { behavior } = setup("router", {
+      models: ROUTER_MODELS,
+      modelProps: () => ({ status: 404, body: PROPS_NOT_SERVED }),
+    })
+    expect(await behavior.slots("router-model-8b")).toBeUndefined()
+  })
+
+  it("falls back to the router preset --parallel while unloaded", async () => {
+    const models = {
+      object: "list",
+      data: [
+        {
+          id: "router-model-8b",
+          status: { value: "unloaded", args: ["--model", "/models/test.gguf", "--parallel", "3"] },
+        },
+      ],
+    }
+    const { behavior } = setup("router", {
+      models,
+      modelProps: () => ({ status: 404, body: PROPS_NOT_SERVED }),
+    })
+    expect(await behavior.slots("router-model-8b")).toBe(3)
+    expect((await behavior.resolveModel("router-model-8b")).slots).toEqual({
+      value: 3,
+      source: "status.args --parallel",
+    })
+  })
+
+  it("falls back to the router preset --parallel when /props answers without total_slots", async () => {
+    const models = {
+      object: "list",
+      data: [{ id: "router-model-8b", status: { value: "loaded", args: ["--parallel", "3"] } }],
+    }
+    const { behavior } = setup("router", {
+      models,
+      modelProps: () => ({ build_info: "test-build" }),
+    })
+    expect(await behavior.slots("router-model-8b")).toBe(3)
+    expect((await behavior.resolveModel("router-model-8b")).slots).toEqual({
+      value: 3,
+      source: "status.args --parallel",
+    })
+  })
+
+  it("parses the --parallel= form from router preset args", async () => {
+    const models = {
+      object: "list",
+      data: [{ id: "router-model-8b", status: { value: "unloaded", args: ["--parallel=2"] } }],
+    }
+    const { behavior } = setup("router", {
+      models,
+      modelProps: () => ({ status: 404, body: PROPS_NOT_SERVED }),
+    })
+    expect(await behavior.slots("router-model-8b")).toBe(2)
+  })
+
+  it("prefers loaded /props total_slots over preset --parallel", async () => {
+    const models = {
+      object: "list",
+      data: [{ id: "router-model-8b", status: { value: "loaded", args: ["--parallel", "2"] } }],
+    }
+    const { behavior } = setup("router", {
+      models,
+      modelProps: () => LLAMA_PROPS,
+    })
+    expect((await behavior.resolveModel("router-model-8b")).slots).toEqual({
+      value: 4,
+      source: "props.total_slots",
+    })
+  })
+
+  it("never consults /props for llama-swap", async () => {
+    const { behavior, calls } = setup("llama-swap", { models: SWAP_MODELS, props: SWAP_PROPS })
+    expect(await behavior.slots("swap-local-8b")).toBeUndefined()
+    expect(calls).toHaveLength(0)
+  })
+
+  it("generic mode makes no /props call for slots() or resolveModel()", async () => {
+    const { behavior, calls } = setup("generic", { models: GENERIC_MODELS })
+    expect(await behavior.slots("foreign-model")).toBeUndefined()
+    expect(calls).toHaveLength(0)
+    const resolution = await behavior.resolveModel("foreign-model")
+    expect(resolution.slots).toEqual({ value: undefined, source: "unknown" })
+    expect(calls.some((c) => c.url.includes("/props"))).toBe(false)
   })
 })
 

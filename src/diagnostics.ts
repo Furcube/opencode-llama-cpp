@@ -34,6 +34,7 @@ export function buildDiagnosticsReport(manager: DiscoveryManager): string {
         lines.push(`      levels: ${levels.join("/")} (${extra?.levelsSource ?? "unknown"})`)
       }
       lines.push(`    output: ${def.limit.output} (min(${extra?.outputCapSource ?? "unknown"}, context))`)
+      lines.push(`    slots: ${extra?.slots ?? "unknown"} (${extra?.slotsSource ?? "unknown"})`)
       if (extra?.nameOverride) lines.push(`    name: "${def.name}" (override.name)`)
     }
   }

@@ -120,6 +120,41 @@ describe("wireCommands", () => {
     expect(typeof data.at).toBe("number")
   })
 
+  it("logs a synchronous emit throw instead of rejecting llama-diag", async () => {
+    routerServer()
+    const config = configFor()
+    const manager = await managerFor(config)
+    const logs: string[] = []
+    const deps = makeDeps(manager, config, (m) => logs.push(m))
+    const commands: CommandDef[] = []
+    const ctx = {
+      rpc: {
+        register: async () => ({
+          events: {
+            emit: () => {
+              throw new Error("sync emit boom")
+            },
+          },
+          dispose: async () => {},
+        }),
+      },
+      command: {
+        transform: async (cb: (editor: { add: (def: CommandDef) => void }) => void) => {
+          cb({ add: (def) => commands.push(def) })
+          return { dispose: async () => {} }
+        },
+      },
+    } as unknown as Plugin.Context
+    await wireCommands(ctx, deps)
+
+    await expect(
+      commands
+        .find((c) => c.name === "llama-diag")!
+        .execute({ sessionID: "ses_1", prompt: { text: "" }, delivery: "steer" }),
+    ).resolves.toBeUndefined()
+    expect(logs.some((m) => m.includes("diagnostics emit failed") && m.includes("sync emit boom"))).toBe(true)
+  })
+
   it("disposes the command registration and the RPC registration", async () => {
     routerServer()
     const config = configFor()

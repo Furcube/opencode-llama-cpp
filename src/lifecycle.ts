@@ -1,5 +1,6 @@
 import type { Plugin } from "@opencode/plugin"
 import { errorMessage } from "./api/client.ts"
+import { isRecord } from "./api/endpoints.ts"
 import type { DiscoveryManager } from "./discovery.ts"
 
 /**
@@ -137,13 +138,18 @@ export function isManaged(deps: LifecycleDeps, providerID: string): boolean {
   return deps.manager.stateFor(providerID) !== undefined
 }
 
+/** Validate a raw model value (`{ providerID, id }`); `undefined` when malformed, empty, or an array. */
+export function modelRefOf(value: unknown): ModelRefLike | undefined {
+  if (!isRecord(value)) return undefined
+  if (typeof value.providerID !== "string" || value.providerID.length === 0) return undefined
+  if (typeof value.id !== "string" || value.id.length === 0) return undefined
+  return { providerID: value.providerID, id: value.id }
+}
+
 /** Defensive `.model` extractor shared by event/hook extractors (selection event wraps it in `data`). */
 function modelRefFrom(source: unknown): ModelRefLike | undefined {
-  const model = (source as { model?: unknown })?.model
-  if (typeof model !== "object" || model === null) return undefined
-  const { providerID, id } = model as { providerID?: unknown; id?: unknown }
-  if (typeof providerID !== "string" || typeof id !== "string") return undefined
-  return { providerID, id }
+  if (!isRecord(source)) return undefined
+  return modelRefOf(source.model)
 }
 
 /** Extract a model ref from a `session.model.selected` event, defensively. */
@@ -186,9 +192,13 @@ export async function wireLifecycle(ctx: SetupContext, deps: LifecycleDeps): Pro
 
   // Request-time path: wait before dispatch (failures logged, request proceeds); covers restored selections.
   // If registration rejects, abort the selection subscription so it cannot leak.
+  // Set synchronously by cleanup before `registration.dispose()` is awaited,
+  // so a hook invocation racing teardown no-ops instead of starting a load.
+  let disposed = false
   let registration: Awaited<ReturnType<typeof ctx.session.hook>>
   try {
     registration = await ctx.session.hook("model.request", async (event) => {
+      if (disposed) return
       if (!deps.autoloadOnMessage) return
       const model = modelRefFromRequest(event)
       if (!model || !isManaged(deps, model.providerID)) return
@@ -204,6 +214,7 @@ export async function wireLifecycle(ctx: SetupContext, deps: LifecycleDeps): Pro
   }
 
   return async () => {
+    disposed = true
     abort.abort()
     try {
       await registration.dispose()

@@ -18,6 +18,10 @@ interface HostState {
   failDisposes: Set<string>
   /** Signals passed to event.subscribe (H1/H2 wiring-failure tests). */
   subscribeSignals: (AbortSignal | undefined)[]
+  /** Names passed to session.hook, in registration order. */
+  hookNames: string[]
+  /** Callbacks passed to session.hook, by hook name. */
+  hookCallbacks: Map<string, unknown>
 }
 
 interface WiringFailures {
@@ -48,6 +52,8 @@ function mockHost(
     disposed: [],
     failDisposes: new Set(),
     subscribeSignals: [],
+    hookNames: [],
+    hookCallbacks: new Map(),
   }
   const makeDispose = (name: string) => async () => {
     state.disposed.push(name)
@@ -73,17 +79,37 @@ function mockHost(
       },
     },
     session: {
-      hook: async (_name: string, _callback: unknown) => {
+      hook: async (name: string, callback: unknown) => {
+        state.hookNames.push(name)
+        state.hookCallbacks.set(name, callback)
         if (wiring.hookRejects) throw new Error("hook rejected")
-        return { dispose: makeDispose("hook") }
+        return { dispose: makeDispose(`hook:${name}`) }
+      },
+      list: async () => ({ data: [], cursor: { next: null } }),
+      get: async () => {
+        throw new Error("no such session")
       },
     },
     event: {
-      subscribe: (opts?: { signal?: AbortSignal }) => {
+      subscribe: (opts?: { signal?: AbortSignal; types?: string[] }) => {
         state.subscribeSignals.push(opts?.signal)
         const queue = [...(extras.initialEvents ?? [])]
         return (async function* () {
-          while (queue.length > 0) yield queue.shift()
+          while (queue.length > 0) {
+            const event = queue.shift()
+            // Host filtering: only subscribed types are delivered.
+            if (
+              opts?.types &&
+              !(
+                typeof event === "object" &&
+                event !== null &&
+                opts.types.includes((event as { type?: unknown }).type as string)
+              )
+            ) {
+              continue
+            }
+            yield event
+          }
         })()
       },
     },
@@ -171,8 +197,36 @@ describe("plugin setup wiring", () => {
     await sleep(1_100)
     // Polling stopped: no further reloads after teardown.
     expect(state.reloads).toBe(reloadsAtCleanup)
-    // Every registration was disposed.
-    expect(state.disposed).toEqual(expect.arrayContaining(["provider", "tool", "hook"]))
+    // Every registration was disposed, including both hooks distinctly.
+    expect(state.disposed).toEqual(expect.arrayContaining(["provider", "tool", "hook:model.request", "hook:context"]))
+  })
+
+  it("registers the slot-guidance context hook by default", async () => {
+    llamaServer()
+    const { ctx, state } = mockHost({ servers: [{ url: TEST_BASE_URL, name: "test" }] })
+
+    const cleanup = await plugin.setup(ctx)
+
+    expect(state.hookNames).toContain("model.request")
+    expect(state.hookNames).toContain("context")
+    expect(state.hookCallbacks.get("model.request")).toBeTypeOf("function")
+    expect(state.hookCallbacks.get("context")).toBeTypeOf("function")
+    await cleanup?.()
+    expect(state.disposed).toContain("hook:model.request")
+    expect(state.disposed).toContain("hook:context")
+  })
+
+  it("skips slot guidance when subagentSlotGuidance is false", async () => {
+    llamaServer()
+    const { ctx, state } = mockHost({
+      servers: [{ url: TEST_BASE_URL, name: "test" }],
+      subagentSlotGuidance: false,
+    })
+
+    const cleanup = await plugin.setup(ctx)
+
+    expect(state.hookNames).toEqual(["model.request"])
+    await cleanup?.()
   })
 
   it("stays inactive on fatal config errors without touching the host", async () => {
@@ -300,7 +354,7 @@ describe("plugin setup wiring", () => {
     // The rejecting disposal must not abort teardown or surface as an
     // unhandled rejection: every registration is still disposed.
     await cleanup?.()
-    expect(state.disposed).toEqual(expect.arrayContaining(["provider", "tool", "hook"]))
+    expect(state.disposed).toEqual(expect.arrayContaining(["provider", "tool", "hook:model.request", "hook:context"]))
   })
 
   it("tears down the lifecycle wiring when tool registration fails (H1)", async () => {
@@ -312,7 +366,8 @@ describe("plugin setup wiring", () => {
     // the selection subscription is aborted and the request hook disposed —
     // a failed setup must not stay half-active.
     expect(state.subscribeSignals[0]?.aborted).toBe(true)
-    expect(state.disposed).toContain("hook")
+    expect(state.disposed).toContain("hook:model.request")
+    expect(state.disposed).toContain("hook:context")
     expect(state.disposed).toContain("provider")
   })
 

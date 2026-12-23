@@ -24,6 +24,7 @@ describe("buildDiagnosticsReport", () => {
     expect(text).toContain("status: unloaded")
     expect(text).toContain("context: 16384 (--ctx-size)")
     expect(text).toContain("output: 16384 (min(config.maxOutputTokens, context))")
+    expect(text).toContain("slots: unknown (unknown)")
   })
 
   it("reports never-refreshed state without inventing data", () => {

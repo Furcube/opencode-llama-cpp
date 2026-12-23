@@ -14,45 +14,55 @@ export default Plugin.define({
     context.renderer.on(CliRenderEvents.RESIZE, onResize)
 
     const unsubscribe = context.client.rpc(LlamaDiag).events.on("diag", (event) => {
-      // Guard whole handler: a throw in the host's `for await` loop would kill
-      // the subscription, so later reports would silently never appear.
+      // Outer guard: covers only the synchronous work here (malformed-event
+      // handling, `dialog.show(...)`/`dialog.set(...)` calls). A throw in
+      // the host's `for await` loop would kill the subscription, so later
+      // reports would silently never appear. The render callback below is
+      // evaluated later by the host, so it has its own guard.
       try {
         // Event data is `unknown` (schema guarantees `{ text, at }`); don't throw on malformed events.
         const text = (event?.data as { text?: unknown } | null | undefined)?.text
         if (typeof text !== "string") return
         const lines = text.split("\n")
         context.ui.dialog.show(() => {
-          const maxHeight = Math.max(8, termHeight() - 8)
-          const body = lines.map((line) => (
-            <text width="100%" wrapMode="word">
-              {line}
-            </text>
-          ))
-          // Wrapped-row estimate: xlarge dialog is 116 wide minus padding; raw line count underestimates.
-          const wrapWidth = 112
-          const rows = lines.reduce((total, line) => total + Math.max(1, Math.ceil(line.length / wrapWidth)), 0)
-          return (
-            <box flexDirection="column" padding={1}>
-              <box flexDirection="row" justifyContent="space-between">
-                <text fg={context.theme.text?.strong}>llama.cpp diagnostics</text>
-                <text fg={context.theme.text?.muted} onMouseUp={() => context.ui.dialog.clear()}>
-                  esc
-                </text>
+          try {
+            const maxHeight = Math.max(8, termHeight() - 8)
+            const body = lines.map((line) => (
+              <text width="100%" wrapMode="word">
+                {line}
+              </text>
+            ))
+            // Wrapped-row estimate: xlarge dialog is 116 wide minus padding; raw line count underestimates.
+            const wrapWidth = 112
+            const rows = lines.reduce((total, line) => total + Math.max(1, Math.ceil(line.length / wrapWidth)), 0)
+            return (
+              <box flexDirection="column" padding={1}>
+                <box flexDirection="row" justifyContent="space-between">
+                  <text fg={context.theme.text?.strong}>llama.cpp diagnostics</text>
+                  <text fg={context.theme.text?.muted} onMouseUp={() => context.ui.dialog.clear()}>
+                    esc
+                  </text>
+                </box>
+                {rows > maxHeight ? (
+                  <scrollbox
+                    maxHeight={maxHeight}
+                    scrollX={false}
+                    verticalScrollbarOptions={{ visible: true }}
+                    horizontalScrollbarOptions={{ visible: false }}
+                  >
+                    {body}
+                  </scrollbox>
+                ) : (
+                  body
+                )}
               </box>
-              {rows > maxHeight ? (
-                <scrollbox
-                  maxHeight={maxHeight}
-                  scrollX={false}
-                  verticalScrollbarOptions={{ visible: true }}
-                  horizontalScrollbarOptions={{ visible: false }}
-                >
-                  {body}
-                </scrollbox>
-              ) : (
-                body
-              )}
-            </box>
-          )
+            )
+          } catch (err) {
+            // Deferred render: the host evaluates this callback after the
+            // outer guard has returned, so catch and log here.
+            console.error(`llama-diag dialog render failed: ${err instanceof Error ? err.message : String(err)}`)
+            return <box />
+          }
         })
         context.ui.dialog.set({ size: "xlarge", centered: true })
       } catch (err) {

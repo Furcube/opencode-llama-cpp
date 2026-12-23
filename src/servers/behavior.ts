@@ -9,7 +9,8 @@ import type { ServerMode } from "./detect.ts"
 /**
  * Per-mode behavior (pi `src/servers/*`, as plain functions): one
  * {@link ServerBehavior} per server, by detected {@link ServerMode}.
- * Resolvers never reject (safe defaults); only `load`/`unload` throw, on real failures.
+ * Field resolvers never reject (safe defaults), except `status()`, which
+ * rejects with `CancelledError` when the caller's signal aborts; `load`/`unload` throw on real failures.
  */
 
 /** Input modalities the plugin can declare for a discovered model. */
@@ -53,6 +54,8 @@ export interface ModelResolution {
   tools: Sourced<boolean | undefined>
   reasoning: Sourced<boolean>
   reasoningLevels: Sourced<string[]>
+  /** Parallel-slot capacity (`/props` `total_slots`, or router preset `--parallel`); `undefined` when unreported. */
+  slots: Sourced<number | undefined>
 }
 
 /**
@@ -74,13 +77,15 @@ export interface ServerBehavior {
   supportsReasoning(modelId: string): Promise<boolean>
   /** Whether the model supports tool calls; undefined when unknown. */
   toolsSupported(modelId: string): Promise<boolean | undefined>
+  /** Parallel-slot capacity from `/props` `total_slots`, or router preset `--parallel`; undefined when unreported. */
+  slots(modelId: string): Promise<number | undefined>
   /** Resolve every detection-driven field (with provenance) and the live load status in one pass. */
   resolveModel(modelId: string): Promise<ModelResolution>
   readonly supportsLoad: boolean
   readonly supportsUnload: boolean
   /** Wait until ready; throws on failure/timeout, or `CancelledError` on abort for loadable modes (checked before peer/status, so already-aborted throws even for peers). Silent return for generic (even aborted) and, unaborted, peers and already loaded/sleeping models — pre-check `status` to distinguish. */
   load(modelId: string, signal?: AbortSignal): Promise<void>
-  /** Wait until released; same abort rule for unloadable modes. Silent return for non-unloadable modes (even aborted) and, unaborted, peers and non-loaded/sleeping (swap: also non-unknown) models — pre-check `supportsUnload`/`status`. */
+  /** Wait until released; same abort rule for unloadable modes. Silent return for non-unloadable modes (even aborted) and, unaborted, peers and non-loaded/sleeping (router and swap: also non-unknown) models — pre-check `supportsUnload`/`status`. */
   unload(modelId: string, signal?: AbortSignal): Promise<void>
 }
 
@@ -94,6 +99,11 @@ function usesProps(mode: ServerMode): boolean {
 /** Throw `CancelledError` when the probe's caller signal has aborted. */
 function throwIfAborted(opts?: RequestOptions): void {
   if (opts?.signal?.aborted) throw new CancelledError("Model status check was cancelled")
+}
+
+/** The models-list entry for `modelId`, when present. */
+function findEntry(models: readonly ModelEntry[], modelId: string): ModelEntry | undefined {
+  return models.find((m) => m.id === modelId)
 }
 
 export function behaviorFor(mode: ServerMode, client: LlamaApiClient, options: BehaviorOptions): ServerBehavior {
@@ -112,10 +122,14 @@ export function behaviorFor(mode: ServerMode, client: LlamaApiClient, options: B
       throwIfAborted(opts) // caller abort classifies as timeout; surface as cancellation
       if (err instanceof ApiError) {
         // Transport/unauthorized failures say nothing about state (a 401 body may carry code 400) — "unknown", not "failed".
-        if (err.kind === "timeout" || err.kind === "unreachable" || err.kind === "invalid_response") {
+        if (
+          err.kind === "timeout" ||
+          err.kind === "unreachable" ||
+          err.kind === "invalid_response" ||
+          err.kind === "unauthorized"
+        ) {
           return "unknown"
         }
-        if (err.kind === "unauthorized") return "unknown"
         if (err.status === 404) return "unloaded" // builds answer 404 for models they don't serve
         if (err.status === 503) return "loading"
         const body = asErrorBody(err.body) // only a parseable error body justifies a state (incl. "failed")
@@ -131,7 +145,7 @@ export function behaviorFor(mode: ServerMode, client: LlamaApiClient, options: B
     const fetchModelsOnce = (): Promise<ModelEntry[]> => (modelsPromise ??= client.models({ live: true, ...opts }))
     try {
       const models = await fetchModelsOnce()
-      if (isPeerEntry(models.find((m) => m.id === modelId))) return "unmanaged"
+      if (isPeerEntry(findEntry(models, modelId))) return "unmanaged"
     } catch {
       throwIfAborted(opts)
       modelsPromise = undefined
@@ -150,7 +164,7 @@ export function behaviorFor(mode: ServerMode, client: LlamaApiClient, options: B
     }
     try {
       const models = await fetchModelsOnce() // live fallback; reuses peer fetch if it succeeded
-      const model = models.find((m) => m.id === modelId)
+      const model = findEntry(models, modelId)
       return model?.status?.value === "loaded" ? "loaded" : "unloaded"
     } catch {
       throwIfAborted(opts)
@@ -188,7 +202,7 @@ export function behaviorFor(mode: ServerMode, client: LlamaApiClient, options: B
     }
     try {
       const models = await client.models()
-      const model = models.find((m) => m.id === modelId)
+      const model = findEntry(models, modelId)
       if (!model) return undefined
       return listModalitiesSourced(model)
     } catch {
@@ -250,7 +264,7 @@ export function behaviorFor(mode: ServerMode, client: LlamaApiClient, options: B
     try {
       if (mode === "llama-swap") {
         const models = await client.models()
-        const levels = models.find((m) => m.id === modelId)?.meta?.llamaswap?.reasoning_effort_levels
+        const levels = findEntry(models, modelId)?.meta?.llamaswap?.reasoning_effort_levels
         return reasoningLevelsFrom(levels, "meta.llamaswap.reasoning_effort_levels")
       }
       if (propsFamily) {
@@ -269,7 +283,7 @@ export function behaviorFor(mode: ServerMode, client: LlamaApiClient, options: B
         }
       }
       const models = await client.models()
-      const efforts = capabilityFlags(models.find((m) => m.id === modelId))?.reasoning_efforts
+      const efforts = capabilityFlags(findEntry(models, modelId))?.reasoning_efforts
       return reasoningLevelsFrom(efforts, "capabilities.reasoning_efforts")
     } catch {
       return { value: [...THINKING_LEVELS], source: "THINKING_LEVELS fallback" }
@@ -281,11 +295,11 @@ export function behaviorFor(mode: ServerMode, client: LlamaApiClient, options: B
     try {
       if (mode === "llama-swap") {
         const models = await client.models()
-        const detected = asBool(models.find((m) => m.id === modelId)?.meta?.llamaswap?.supports_reasoning)
+        const detected = asBool(findEntry(models, modelId)?.meta?.llamaswap?.supports_reasoning)
         return detected === undefined ? undefined : { value: detected, source: "meta.llamaswap.supports_reasoning" }
       }
       const models = await client.models()
-      const detected = capabilityFlags(models.find((m) => m.id === modelId))?.reasoning
+      const detected = capabilityFlags(findEntry(models, modelId))?.reasoning
       return detected === undefined ? undefined : { value: detected, source: "capabilities.reasoning" }
     } catch {
       return undefined
@@ -328,7 +342,7 @@ export function behaviorFor(mode: ServerMode, client: LlamaApiClient, options: B
         }
       }
       const models = await client.models()
-      const detected = capabilityFlags(models.find((m) => m.id === modelId))?.tools
+      const detected = capabilityFlags(findEntry(models, modelId))?.tools
       return detected === undefined ? undefined : { value: detected, source: "capabilities.tools" }
     } catch {
       return undefined
@@ -345,6 +359,38 @@ export function behaviorFor(mode: ServerMode, client: LlamaApiClient, options: B
     if (detected !== undefined) return detected
     const override = overrideOf(modelId)?.tools
     if (override !== undefined) return { value: override, source: "override.tools" }
+    return { value: undefined, source: "unknown" }
+  }
+
+  /** Parallel-slot capacity: `/props` `total_slots`, else router preset `--parallel`; `undefined` when unreported. */
+  async function slots(modelId: string): Promise<number | undefined> {
+    return (await slotsSourced(modelId)).value
+  }
+
+  async function slotsSourced(modelId: string): Promise<Sourced<number | undefined>> {
+    if (propsFamily) {
+      try {
+        const props = await client.propsForModel(modelId)
+        const total = coerceServerPositiveInt(props.total_slots)
+        if (total !== undefined) return { value: total, source: "props.total_slots" }
+        // Missing `total_slots`: only the router gets the `--parallel`
+        // fallback below; other props-family modes fall through to unknown.
+      } catch {
+        // Same router-only fall-through as the missing-`total_slots` path
+        // above; unreported means unknown, not zero.
+      }
+    }
+    // Router presets carry `--parallel` in `/v1/models` `status.args` even while
+    // unloaded, where `/props` reports nothing; loaded values above win.
+    if (mode === "router") {
+      try {
+        const models = await client.models()
+        const parallel = parseArgNumber(findEntry(models, modelId)?.status?.args ?? [], "--parallel")
+        if (parallel !== undefined) return { value: parallel, source: "status.args --parallel" }
+      } catch {
+        // Fall through to unknown.
+      }
+    }
     return { value: undefined, source: "unknown" }
   }
 
@@ -472,8 +518,9 @@ export function behaviorFor(mode: ServerMode, client: LlamaApiClient, options: B
       return
     }
     // Router: other states emit no "unloaded" transition — short-circuit instead of polling to timeout.
+    // `unknown` says nothing about residency, so proceed like the llama-swap branch.
     const current = await status(modelId, deadlineOpts(deadline, signal))
-    if (current !== "loaded" && current !== "sleeping") return
+    if (current !== "loaded" && current !== "sleeping" && current !== "unknown") return
     try {
       await client.unloadModel(modelId, deadlineOpts(deadline, signal))
     } catch (err) {
@@ -487,14 +534,23 @@ export function behaviorFor(mode: ServerMode, client: LlamaApiClient, options: B
     // Resolve reasoning once, hand it to levels (never disagree/re-detect); start status once and share it with context (router consults it too).
     const reasoning = await supportsReasoningSourced(modelId)
     const statusPromise = status(modelId).catch(() => "unknown" as ModelStatus)
-    const [statusValue, caps, ctx, tools, levels] = await Promise.all([
+    const [statusValue, caps, ctx, tools, levels, slotCapacity] = await Promise.all([
       statusPromise,
       capabilitiesSourced(modelId),
       contextSizeSourced(modelId, statusPromise),
       toolsSupportedSourced(modelId),
       reasoningLevelsSourced(modelId, reasoning),
+      slotsSourced(modelId),
     ])
-    return { status: statusValue, capabilities: caps, contextSize: ctx, tools, reasoning, reasoningLevels: levels }
+    return {
+      status: statusValue,
+      capabilities: caps,
+      contextSize: ctx,
+      tools,
+      reasoning,
+      reasoningLevels: levels,
+      slots: slotCapacity,
+    }
   }
 
   return {
@@ -505,6 +561,7 @@ export function behaviorFor(mode: ServerMode, client: LlamaApiClient, options: B
     reasoningLevels,
     supportsReasoning,
     toolsSupported,
+    slots,
     resolveModel,
     supportsLoad,
     supportsUnload,
@@ -541,7 +598,7 @@ function isPeerEntry(model: ModelEntry | undefined): boolean {
 export async function isPeerModel(client: LlamaApiClient, modelId: string, opts?: RequestOptions): Promise<boolean> {
   try {
     const models = await client.models({ live: true, ...opts }) // live: status path must not read discovery memo
-    return isPeerEntry(models.find((m) => m.id === modelId))
+    return isPeerEntry(findEntry(models, modelId))
   } catch {
     throwIfAborted(opts)
     return false
@@ -638,7 +695,7 @@ async function fieldContextSourced(
 ): Promise<Sourced<number> | undefined> {
   try {
     const models = await client.models()
-    const model = models.find((m) => m.id === modelId)
+    const model = findEntry(models, modelId)
     const value = model ? coerceServerPositiveInt(pick(model)) : undefined
     return value === undefined ? undefined : { value, source }
   } catch {
@@ -681,7 +738,7 @@ async function listContext(client: LlamaApiClient, modelId: string): Promise<Sou
   return fieldContextSourced(client, modelId, (m) => m.meta?.n_ctx, "meta.n_ctx")
 }
 
-/** pi's router chain: loaded/sleeping → `meta.n_ctx` → `/props` → `context_length`; unloaded → CLI `--ctx-size`/`--fit-ctx` (boolean form degrades via NaN) → `context_length`. Unloaded path never consults `/props`. */
+/** pi's router chain: loaded/sleeping → `meta.n_ctx` → `/props` → `context_length`; every other status (`unloaded`, `loading`, `failed`, `unknown`) → CLI `--ctx-size`/`--fit-ctx` (boolean form degrades via NaN) → `context_length`. The non-resident path never consults `/props`. */
 async function routerContext(
   client: LlamaApiClient,
   modelId: string,
@@ -693,7 +750,7 @@ async function routerContext(
   } catch {
     models = []
   }
-  const model = models.find((m) => m.id === modelId)
+  const model = findEntry(models, modelId)
   const currentStatus = await statusPromise
   if (currentStatus === "loaded" || currentStatus === "sleeping") {
     // sleeping is resident: keep live `meta.n_ctx`

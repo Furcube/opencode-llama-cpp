@@ -2,7 +2,6 @@ import { ApiError, LlamaApiClient } from "../api/client.ts"
 import type { ModelEntry, PropsResponse } from "../api/endpoints.ts"
 import { coerceServerPositiveInt } from "../utils/numbers.ts"
 
-/** Server mode detection (pi `detectMode.ts` + health/auth pass). */
 /**
  * `llama-swap` (`src`), `router` (`role`), `legacy`/`single` (llama.cpp shape,
  * split by positive `max_model_len` on first model), else `generic` (unmanaged).

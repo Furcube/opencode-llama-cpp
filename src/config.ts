@@ -22,14 +22,25 @@ const MIN_POLL_INTERVAL_MS = 1_000
 const MIN_LOAD_POLL_INTERVAL_MS = 100
 const MIN_LOAD_POLL_TIMEOUT_MS = 1_000
 const MIN_REQUEST_TIMEOUT_MS = 100
+/** `setInterval`/`setTimeout`/`AbortSignal.timeout` treat values above `2^31 - 1` as 1 ms; clamp interval/timeout scalars to it. */
+const MAX_TIMER_MS = 2_147_483_647
 
 /** HTTP token characters for a header name (RFC 9110 `token`); `fetch` throws on anything else. */
 const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
+/** True when a value contains a control character (`\x00`–`\x1F`, `\x7F`), invalid in header values and API keys. */
+function hasControlChar(value: string): boolean {
+  for (const char of value) {
+    const code = char.charCodeAt(0)
+    if (code <= 0x1f || code === 0x7f) return true
+  }
+  return false
+}
 
 /** Defaults for every scalar option; pi-llama-cpp compatible where applicable. */
 export const DEFAULTS = {
   autoloadOnSelect: true,
   autoloadOnMessage: true,
+  subagentSlotGuidance: true,
   sortBy: "asc",
   pollIntervalMs: 30_000,
   loadPollIntervalMs: 500,
@@ -54,6 +65,8 @@ export function parseConfig(options: unknown, env: NodeJS.ProcessEnv = process.e
       asBoolean(record.autoloadOnSelect, "options.autoloadOnSelect", warnings) ?? DEFAULTS.autoloadOnSelect,
     autoloadOnMessage:
       asBoolean(record.autoloadOnMessage, "options.autoloadOnMessage", warnings) ?? DEFAULTS.autoloadOnMessage,
+    subagentSlotGuidance:
+      asBoolean(record.subagentSlotGuidance, "options.subagentSlotGuidance", warnings) ?? DEFAULTS.subagentSlotGuidance,
     sortBy: asSortBy(record.sortBy, "options.sortBy", warnings) ?? DEFAULTS.sortBy,
     filter: asStringArray(record.filter, "options.filter", warnings) ?? [],
     pollIntervalMs:
@@ -199,10 +212,14 @@ function resolveServerSecrets(
   if (apiKeyRaw !== undefined) {
     if (typeof apiKeyRaw !== "string" || apiKeyRaw.trim().length === 0) {
       warnings.push(`Server '${name}': ignored non-string or empty apiKey`)
+    } else if (hasControlChar(apiKeyRaw.trim())) {
+      warnings.push(`Server '${name}': ignored apiKey containing control characters`)
     } else {
       const apiKey = resolveSecret(apiKeyRaw.trim(), env)
       if (apiKey === undefined) warnings.push(`Server '${name}': could not resolve apiKey — continuing without it`)
-      else resolved.apiKey = apiKey
+      else if (hasControlChar(apiKey)) {
+        warnings.push(`Server '${name}': ignored apiKey containing control characters`)
+      } else resolved.apiKey = apiKey
     }
   }
   if (headers !== undefined) {
@@ -215,9 +232,15 @@ function resolveServerSecrets(
         warnings.push(`Server '${name}': ignored non-string or empty header '${header}'`)
         continue
       }
+      if (hasControlChar(rawValue.trim())) {
+        warnings.push(`Server '${name}': ignored header '${header}' containing control characters`)
+        continue
+      }
       const value = resolveSecret(rawValue.trim(), env)
       if (value === undefined) warnings.push(`Server '${name}': could not resolve header '${header}' — omitted`)
-      else resolved.headers[header] = value
+      else if (hasControlChar(value)) {
+        warnings.push(`Server '${name}': ignored header '${header}' containing control characters`)
+      } else resolved.headers[header] = value
     }
   }
   return resolved
@@ -329,12 +352,16 @@ function asSortBy(value: unknown, label: string, problems: string[]): "asc" | "d
   return value
 }
 
-/** Clamp a validated interval scalar to its sane minimum, warning when clamped. */
+/** Clamp a validated interval/timeout scalar to its sane minimum and timer maximum, warning when clamped. */
 function clampInterval(value: number | undefined, min: number, label: string, warnings: string[]): number | undefined {
   if (value === undefined) return undefined
   if (value < min) {
     warnings.push(`${label}=${value} is below the sane minimum of ${min} ms — clamped`)
     return min
+  }
+  if (value > MAX_TIMER_MS) {
+    warnings.push(`${label}=${value} exceeds the maximum of ${MAX_TIMER_MS} ms — clamped`)
+    return MAX_TIMER_MS
   }
   return value
 }

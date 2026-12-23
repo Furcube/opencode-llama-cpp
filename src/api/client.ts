@@ -60,7 +60,7 @@ interface MemoEntry<T> {
 }
 
 /** True for fetch failures caused by a timeout signal (either abort name). */
-export function isTimeoutError(err: unknown): boolean {
+function isTimeoutError(err: unknown): boolean {
   return err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")
 }
 
@@ -98,9 +98,11 @@ export class LlamaApiClient {
   }
 
   /**
-   * `GET /props` (never loads a model). Unlike `propsForModel`, a non-object
-   * body returns `undefined` instead of throwing, so `probeServer` can mark
-   * `propsFailed` and retain mode rather than treat it as a transport failure.
+   * `GET /props` (never loads a model). Unlike `propsForModel`, a JSON
+   * non-object (or empty) body returns `undefined` instead of throwing, so
+   * `probeServer` can mark `propsFailed` and retain mode rather than treat it
+   * as a transport failure. A non-JSON 2xx body still throws `invalid_response`
+   * from `getRaw`.
    */
   async props(): Promise<PropsResponse | undefined> {
     return asProps(await this.getRaw("/props"))

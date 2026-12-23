@@ -36,10 +36,15 @@ export async function wireCommands(ctx: SetupContext, deps: LifecycleDeps): Prom
           await deps.manager.poll()
           const text = buildDiagnosticsReport(deps.manager)
           deps.log(`llama-diag: emitting ${text.length} bytes of diagnostics`)
-          await rpc.events.emit("diag", { text, at: Date.now() }).then(
-            () => deps.log("llama-diag: diagnostics emitted"),
-            (err: unknown) => deps.log(`diagnostics emit failed: ${errorMessage(err)}`),
-          )
+          try {
+            await rpc.events.emit("diag", { text, at: Date.now() }).then(
+              () => deps.log("llama-diag: diagnostics emitted"),
+              (err: unknown) => deps.log(`diagnostics emit failed: ${errorMessage(err)}`),
+            )
+          } catch (err) {
+            // Synchronous throw from `emit` (before any promise exists): log like a rejection.
+            deps.log(`diagnostics emit failed: ${errorMessage(err)}`)
+          }
         },
       })
     })
@@ -48,7 +53,7 @@ export async function wireCommands(ctx: SetupContext, deps: LifecycleDeps): Prom
     throw err
   }
   return {
-    // No error sink: disposal failures are swallowed, as before.
+    // No error sink: disposal failures are swallowed (teardown is best-effort).
     dispose: async () => teardownAll([() => transform.dispose(), () => rpc.dispose()]),
   }
 }

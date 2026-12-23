@@ -72,6 +72,7 @@ A complete example — every option, with the server block first:
         ],
         "autoloadOnSelect": true, // load a model when picked in the model selector
         "autoloadOnMessage": true, // ensure the model is loaded before dispatching a request
+        "subagentSlotGuidance": true, // tell the model how many llama.cpp slots are free before spawning subagents
         "sortBy": "asc", // model sort order ("asc" | "desc")
         "filter": [], // substring filter; empty = all models
         "pollIntervalMs": 30000, // discovery poll interval
@@ -92,20 +93,21 @@ A complete example — every option, with the server block first:
 
 Parameter reference:
 
-| Option               | Default  | Description                                                                                   |
-| -------------------- | -------- | --------------------------------------------------------------------------------------------- |
-| `servers[]`          | —        | `{ url, name?, apiKey?, headers?, overrides? }`; `url` may hold several URLs separated by `;` |
-| `autoloadOnSelect`   | `true`   | Load a model when picked in the model selector                                                |
-| `autoloadOnMessage`  | `true`   | Ensure the model is loaded before dispatching a request                                       |
-| `sortBy`             | `"asc"`  | Model sort order                                                                              |
-| `filter[]`           | `[]`     | Substring filter; empty means all models                                                      |
-| `pollIntervalMs`     | `30000`  | Discovery poll interval                                                                       |
-| `loadPollIntervalMs` | `500`    | Load-progress poll interval                                                                   |
-| `loadPollTimeoutMs`  | `60000`  | Max wait for a model load                                                                     |
-| `requestTimeoutMs`   | `15000`  | Per-request HTTP timeout                                                                      |
-| `defaultContextSize` | `128000` | Fallback context window when the server reports none                                          |
-| `maxOutputTokens`    | `32768`  | Default max output tokens per request                                                         |
-| `overrides{}`        | —        | Global per-model overrides (see below)                                                        |
+| Option                 | Default  | Description                                                                                                                                                                                                                                                                                                                            |
+| ---------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `servers[]`            | —        | `{ url, name?, apiKey?, headers?, overrides? }`; `url` may hold several URLs separated by `;`                                                                                                                                                                                                                                          |
+| `autoloadOnSelect`     | `true`   | Load a model when picked in the model selector                                                                                                                                                                                                                                                                                         |
+| `autoloadOnMessage`    | `true`   | Ensure the model is loaded before dispatching a request                                                                                                                                                                                                                                                                                |
+| `subagentSlotGuidance` | `true`   | Append a per-request, ephemeral note to the `subagent`/`execute` tool descriptions telling the model how many llama.cpp slots (`/props` `total_slots`, or the router preset `--parallel`) are free for the current model, based on all active sessions (roots and subagents). Only when a capacity is reported; set `false` to disable |
+| `sortBy`               | `"asc"`  | Model sort order                                                                                                                                                                                                                                                                                                                       |
+| `filter[]`             | `[]`     | Substring filter; empty means all models                                                                                                                                                                                                                                                                                               |
+| `pollIntervalMs`       | `30000`  | Discovery poll interval                                                                                                                                                                                                                                                                                                                |
+| `loadPollIntervalMs`   | `500`    | Load-progress poll interval                                                                                                                                                                                                                                                                                                            |
+| `loadPollTimeoutMs`    | `60000`  | Max wait for a model load                                                                                                                                                                                                                                                                                                              |
+| `requestTimeoutMs`     | `15000`  | Per-request HTTP timeout                                                                                                                                                                                                                                                                                                               |
+| `defaultContextSize`   | `128000` | Fallback context window when the server reports none                                                                                                                                                                                                                                                                                   |
+| `maxOutputTokens`      | `32768`  | Default max output tokens per request                                                                                                                                                                                                                                                                                                  |
+| `overrides{}`          | —        | Global per-model overrides (see below)                                                                                                                                                                                                                                                                                                 |
 
 **Servers via env**: `OPENCODE_LLAMA_SERVERS` (semicolon-separated URLs, highest priority) or the legacy `LLAMA_SERVER_URL`. These are URL-only; `apiKey`/`headers`/`overrides` require the options path.
 

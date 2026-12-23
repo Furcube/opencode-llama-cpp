@@ -57,6 +57,11 @@ export interface PluginOptionsInput {
   autoloadOnSelect?: boolean
   /** Ensure the model is loaded before dispatching a request. Default true. */
   autoloadOnMessage?: boolean
+  /**
+   * Tell the model how many llama.cpp slots are free (per request, ephemeral)
+   * before it spawns subagents. Default true; set false to disable.
+   */
+  subagentSlotGuidance?: boolean
   /** Model sort order. Default "asc". */
   sortBy?: "asc" | "desc"
   /** Substring filter; only models matching at least one entry are exposed. Empty means all. */
@@ -82,6 +87,7 @@ export interface PluginConfig {
   servers: ServerConfig[]
   autoloadOnSelect: boolean
   autoloadOnMessage: boolean
+  subagentSlotGuidance: boolean
   sortBy: "asc" | "desc"
   filter: string[]
   pollIntervalMs: number

@@ -2,8 +2,10 @@ import { execSync } from "node:child_process"
 
 /**
  * Secret values: `!command`, `$VAR`, `${VAR}`, `$$`/`$!` escapes (pi parity).
- * Only WHOLE-value references resolve — `"Bearer $TOKEN"` passes through
- * literally. Unresolvable (missing/empty env, failed/empty command) → `undefined`.
+ * Only WHOLE-value references resolve. Only non-`$`-prefixed values pass
+ * through literally — a leading-`$` partial such as `$VAR-suffix` (or any
+ * other non-whole-value `$` form) returns `undefined`. Unresolvable
+ * (missing/empty env, failed/empty command) → `undefined`.
  */
 export function resolveSecret(raw: string, env?: Record<string, string | undefined>): string | undefined {
   if (!raw) return undefined

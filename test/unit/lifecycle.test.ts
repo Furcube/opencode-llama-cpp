@@ -57,6 +57,13 @@ describe("modelRef extraction", () => {
     expect(modelRefFromRequest({})).toBeUndefined()
     expect(modelRefFromRequest({ model: null })).toBeUndefined()
   })
+
+  it("rejects empty-string and array model refs", () => {
+    expect(modelRefFromEvent({ data: { model: { providerID: "", id: "m" } } })).toBeUndefined()
+    expect(modelRefFromEvent({ data: { model: { providerID: "p", id: "" } } })).toBeUndefined()
+    expect(modelRefFromRequest({ model: [] })).toBeUndefined()
+    expect(modelRefFromEvent({ data: [] })).toBeUndefined()
+  })
 })
 
 describe("ensureLoaded", () => {
@@ -329,7 +336,7 @@ function mockHost(opts: { crashAfter?: number } = {}): MockHost {
   }
   host.ctx = {
     event: {
-      subscribe: (options?: { signal?: AbortSignal }) => ({
+      subscribe: (options?: { signal?: AbortSignal; types?: string[] }) => ({
         [Symbol.asyncIterator]: () => {
           let index = 0
           return {
@@ -343,6 +350,9 @@ function mockHost(opts: { crashAfter?: number } = {}): MockHost {
               for (;;) {
                 if (index < events.length) {
                   const event = events[index++]
+                  if (event === undefined) continue
+                  // Host filtering: only subscribed types are delivered.
+                  if (options?.types && !options.types.includes(event.type)) continue
                   return { done: false as const, value: event }
                 }
                 if (options?.signal?.aborted) return { done: true as const, value: undefined }
@@ -468,6 +478,42 @@ describe("wireLifecycle", () => {
     // Unmanaged providers pass through without loading.
     await host.requestHook!({ model: { providerID: "openai", id: "gpt" } })
   })
+  it("does not call ensureLoaded when the hook fires after cleanup starts", async () => {
+    const { calls, state } = routerServer()
+    const config = configFor()
+    const manager = await managerFor(config)
+    const deps = makeDeps(manager, config)
+    const host = mockHost()
+
+    const cleanup = await wireLifecycle(host.ctx, deps)
+    const cleanupPromise = cleanup()
+    // Disposal guard is set synchronously before dispose() is awaited.
+    await host.requestHook!({ model: { providerID: "llama-cpp-test", id: "router-model-8b" } })
+    await cleanupPromise
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(state.loaded).toBe(false)
+    expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/models/load"))).toBe(false)
+  })
+
+  it("does not deliver events outside the subscribed types", async () => {
+    const { calls } = routerServer()
+    const config = configFor()
+    const manager = await managerFor(config)
+    const deps = makeDeps(manager, config)
+    const host = mockHost()
+
+    const cleanup = await wireLifecycle(host.ctx, deps)
+    // Same payload as a selection, but a different type: the host fake
+    // filters it out, so no load starts even though the shape would parse.
+    host.emit({
+      type: "session.other",
+      data: { model: { providerID: "llama-cpp-test", id: "router-model-8b" } },
+    })
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(calls.some((c) => c.method === "POST")).toBe(false)
+    await cleanup()
+  })
+
   it("respects autoloadOnMessage = false", async () => {
     const { state } = routerServer()
     const config = configFor({ autoloadOnMessage: false })
