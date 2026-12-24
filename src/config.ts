@@ -178,15 +178,9 @@ function resolveServers(input: unknown, env: NodeJS.ProcessEnv, errors: string[]
       for (const parsedUrl of parseUrls(rawUrl, warn)) {
         pushServerOnce(seen, servers, parsedUrl, warn, (url) => {
           // One entry may expand to several URLs; keep names unique for provider IDs.
-          const base = name ?? `server-${servers.length + 1}`
-          const unique = uniqueId(base, usedNames)
-          secrets ??= resolveServerSecrets(
-            record.apiKey,
-            headers,
-            warnings,
-            env,
-            name ?? `server-${servers.length + 1}`,
-          )
+          // The uniquified name also labels secret warnings, so they match the provider ID.
+          const unique = uniqueId(name ?? `server-${servers.length + 1}`, usedNames)
+          secrets ??= resolveServerSecrets(record.apiKey, headers, warnings, env, unique)
           return makeServer(url, unique, secrets, serverOverrides, true)
         })
       }

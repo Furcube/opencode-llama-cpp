@@ -47,6 +47,14 @@ export interface EnsureLoadedResult {
 /** Message returned to a waiter whose call was interrupted. */
 const CANCELLED = "Model loading was cancelled"
 
+/**
+ * Skipped-load wording shared by the status pre-checks and the load-outcome
+ * mapping, so a peer/unsupported model reports identically on either path
+ * (the outcome can race a pre-check, e.g. a peer appearing between them).
+ */
+const PEER_SKIPPED = "it is an unmanaged model (llama-swap peer) — the plugin does not load it"
+const unsupportedLoadSkipped = (mode: CoreBehavior["mode"]) => `server mode ${mode} does not support loading`
+
 /** Shared load state for one plugin instance: in-flight dedup and the failure cooldown, plus the single load run and per-caller wait. */
 export class LoadCoordinator {
   /** In-flight dedup (key → pending load); instance-scoped so instances never share promises. */
@@ -129,25 +137,19 @@ export class LoadCoordinator {
       const behavior: Pick<CoreBehavior, "mode" | "supportsLoad" | "status" | "load"> | undefined =
         this.manager.behaviorFor(providerID)
       if (!behavior) return { loaded: false, skipped: `provider ${providerID} is not managed` }
-      if (!behavior.supportsLoad)
-        return { loaded: false, skipped: `server mode ${behavior.mode} does not support loading` }
+      if (!behavior.supportsLoad) return { loaded: false, skipped: unsupportedLoadSkipped(behavior.mode) }
       const status = await behavior.status(modelID)
       if (status === "loaded" || status === "sleeping") return { loaded: true }
       // "unmanaged" (llama-swap peer): never claim a load the plugin cannot perform.
       if (status === "unmanaged") {
-        return { loaded: false, skipped: "it is an unmanaged model (llama-swap peer) — the plugin does not load it" }
+        return { loaded: false, skipped: PEER_SKIPPED }
       }
       const outcome = await behavior.load(modelID) // no caller signal: shared load runs to completion (see ensureLoaded)
       if (outcome.outcome === "skipped") {
         // Race with the pre-checks above (e.g. a peer appearing between them):
         // preserve the same skipped wording as those pre-checks.
-        if (outcome.reason === "peer")
-          return {
-            loaded: false,
-            skipped: "it is an unmanaged model (llama-swap peer) — the plugin does not load it",
-          }
-        if (outcome.reason === "unsupported")
-          return { loaded: false, skipped: `server mode ${behavior.mode} does not support loading` }
+        if (outcome.reason === "peer") return { loaded: false, skipped: PEER_SKIPPED }
+        if (outcome.reason === "unsupported") return { loaded: false, skipped: unsupportedLoadSkipped(behavior.mode) }
         return { loaded: false, skipped: `load skipped${outcome.reason ? `: ${outcome.reason}` : ""}` }
       }
       return { loaded: true }

@@ -4,6 +4,7 @@ import { modelRefOf } from "./model-ref.ts"
 import { SlotOccupancy } from "./slot-occupancy.ts"
 import { seedOccupancy, SLOT_EVENT_TYPES, SlotTracker } from "./slot-tracker.ts"
 import type { ModelRefLike } from "./types.ts"
+import { EventPump } from "./utils/event-pump.ts"
 import { disposeQuietly, registerHookWithAbort } from "./utils/wiring.ts"
 
 export { SlotOccupancy } from "./slot-occupancy.ts"
@@ -99,9 +100,9 @@ export async function wireSlots(
 ): Promise<() => Promise<void>> {
   const abort = new AbortController()
   const tracker = new SlotTracker((sessionID) => resolveSessionModel(ctx, sessionID), abort.signal)
-  // Fail-closed: annotate only while the iterator is running and seeding
+  // Fail-closed: annotate only while the event stream is running and seeding
   // has settled. `ready` is set once after the seed (success or failure)
-  // and clears the moment the iterator ends, normally or not.
+  // and clears the moment the stream ends, normally or not.
   let ready = false
 
   void (async () => {
@@ -115,47 +116,28 @@ export async function wireSlots(
       if (!abort.signal.aborted) log(`slot tracker stopped: ${errorMessage(err)}`)
       return
     }
-    // `subscribe()` is lazy: iteration starts the subscription. Pump
-    // immediately and buffer into a FIFO queue, so events emitted while
-    // seeding are replayed in order after the snapshot instead of lost.
-    const buffered: unknown[] = []
-    let pumpDone = false
-    let waiter: (() => void) | undefined
-    const notify = () => {
-      const resolve = waiter
-      waiter = undefined
-      resolve?.()
-    }
-    void (async () => {
-      try {
-        for await (const event of events) {
-          buffered.push(event)
-          notify()
-        }
-      } catch (err) {
+    // `subscribe()` is lazy: iteration starts the subscription. The pump
+    // buffers events emitted while seeding so they replay in order after the
+    // snapshot instead of being lost, and clears `ready` the moment the
+    // stream ends.
+    const pump = new EventPump(events, {
+      onError: (err) => {
         if (!abort.signal.aborted) log(`slot tracker stopped: ${errorMessage(err)}`)
-      } finally {
-        pumpDone = true
+      },
+      onEnd: () => {
         ready = false
-        notify()
-      }
-    })()
+      },
+    })
     try {
       await seedOccupancy(ctx, tracker.occupancy, abort.signal)
     } catch (err) {
       if (!abort.signal.aborted) log(`slot seed failed: ${errorMessage(err)}`)
     }
-    // Seed settled (success or failure): go live only if the pump is
+    // Seed settled (success or failure): go live only if the stream is
     // still running and teardown has not begun; a seed finishing after
     // cleanup must not re-enable the hook.
-    if (!pumpDone && !abort.signal.aborted) ready = true
-    while (true) {
-      while (buffered.length > 0) tracker.handleEvent(buffered.shift()!)
-      if (pumpDone) break
-      await new Promise<void>((resolve) => {
-        waiter = resolve
-      })
-    }
+    if (!pump.isEnded && !abort.signal.aborted) ready = true
+    await pump.drain((event) => tracker.handleEvent(event))
   })()
 
   // If registration rejects, abort the subscription so it cannot leak.
