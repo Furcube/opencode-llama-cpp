@@ -74,10 +74,7 @@ function mockHost(
       if (state.failDisposes.has(`hook:${name}`)) throw new Error(`hook:${name} dispose exploded`)
     },
   })
-  const providerTransforms: ((editor: {
-    get: (id: string) => unknown
-    add: (input: unknown) => void
-  }) => void)[] = []
+  const providerTransforms: ((editor: { get: (id: string) => unknown; add: (input: unknown) => void }) => void)[] = []
   const runProviderTransforms = () => {
     for (const cb of providerTransforms) {
       cb({
@@ -98,9 +95,7 @@ function mockHost(
         state.reloads += 1
         runProviderTransforms()
       },
-      transform: async (
-        cb: (editor: { get: (id: string) => unknown; add: (input: unknown) => void }) => void,
-      ) => {
+      transform: async (cb: (editor: { get: (id: string) => unknown; add: (input: unknown) => void }) => void) => {
         providerTransforms.push(cb)
         runProviderTransforms()
         return { dispose: makeDispose("provider") }

@@ -39,12 +39,16 @@ export function buildDiagnosticsReport(states: readonly ServerState[]): string {
       )
       lines.push(`    input: ${sourced(common.input, extra?.inputSource)}`)
       const levels = def.variants.map((v) => v.settings?.reasoningEffort).filter((l): l is string => l !== undefined)
-      lines.push(`    reasoning: ${sourced(extra ? (extra.reasoning ? "yes" : "no") : "unknown", extra?.reasoningSource)}`)
+      lines.push(
+        `    reasoning: ${sourced(extra ? (extra.reasoning ? "yes" : "no") : "unknown", extra?.reasoningSource)}`,
+      )
       if (levels.length > 0) {
         lines.push(`      levels: ${sourced(levels.join("/"), extra?.levelsSource)}`)
       }
       lines.push(`    output: ${def.limit.output} (min(${extra?.outputCapSource ?? "unknown"}, context))`)
-      lines.push(`    slots: ${sourced(extra?.slots !== undefined ? String(extra.slots) : "unknown", extra?.slotsSource)}`)
+      lines.push(
+        `    slots: ${sourced(extra?.slots !== undefined ? String(extra.slots) : "unknown", extra?.slotsSource)}`,
+      )
       if (extra?.nameOverride) lines.push(`    name: "${def.name}" (override.name)`)
     }
   }

@@ -128,7 +128,7 @@ export async function discoverInto(
     state.failing = false
     const overrides = mergedOverrides(config, state.server)
     const behavior = behaviorForState(state, config, client, effectiveMode)
-    const { models, extra } = await buildModels(state.providerID, probe.models, behavior, config, overrides)
+    const { models, extra } = await buildModels(state.providerID, probe.models, behavior, config, overrides, log)
     state.mode = effectiveMode
     // Record extras/refresh even when the inventory is unchanged (hash check below).
     state.extra = extra
@@ -160,7 +160,6 @@ export interface DiscoveryManagerOptions {
    * rejection leaves the reload pending for the next pass to retry. */
   onChange?: () => void | Promise<void>
 }
-
 
 /** Per-server discovery state + polling loop. Servers are probed in parallel; each settles independently. */
 export class DiscoveryManager {

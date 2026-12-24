@@ -238,6 +238,27 @@ describe("finishOnCancel", () => {
     expect(cancelled).toBe(false)
     expect(emitted.at(-1)!.done).toBe(true)
   })
+
+  it("emits done and propagates the error when the upstream errors mid-stream", async () => {
+    const emitted: PrefillEventData[] = []
+    const t = tracker(0, emitted, { now: 0 })
+    let upstream: ReadableStreamDefaultController<Uint8Array> | undefined
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) {
+        upstream = controller
+        // Stays open after the chunk: only an error can end the stream.
+        controller.enqueue(new TextEncoder().encode(line(pp(100, 0, 50, 10))))
+      },
+    })
+    const reader = finishOnCancel(source.pipeThrough(ssePrefillTransform(t)), () => t.handleEnd()).getReader()
+    const first = await reader.read()
+    expect(first.done).toBe(false)
+    upstream!.error(new Error("connection reset"))
+    await expect(reader.read()).rejects.toThrow("connection reset")
+    // One progress emit, then exactly one done from the error path.
+    expect(emitted).toHaveLength(2)
+    expect(emitted[1]!.done).toBe(true)
+  })
 })
 
 function mockHost() {

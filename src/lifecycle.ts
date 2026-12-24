@@ -174,7 +174,11 @@ export function isManaged(deps: Pick<PluginDeps, "manager">, providerID: string)
 }
 
 /** Polls until the first discovery pass has landed the inventory (`refreshedAt` set after the build) or the deadline/abort passes. */
-async function waitForManaged(deps: Pick<PluginDeps, "manager">, providerID: string, signal: AbortSignal): Promise<boolean> {
+async function waitForManaged(
+  deps: Pick<PluginDeps, "manager">,
+  providerID: string,
+  signal: AbortSignal,
+): Promise<boolean> {
   const deadline = Date.now() + 2_000
   while (deps.manager.stateFor(providerID)?.refreshedAt === undefined) {
     if (signal.aborted || Date.now() >= deadline) return false

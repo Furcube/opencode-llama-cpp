@@ -382,7 +382,6 @@ describe("parseConfig — scalar options", () => {
     expect(config.prefillSignificantTokens).toBe(0)
   })
 
-
   it("warns and keeps the default when prefillSignificantTokens is negative or fractional", () => {
     for (const bad of [-1, 1.5, "1024"]) {
       const { config, warnings } = parse({ prefillSignificantTokens: bad })

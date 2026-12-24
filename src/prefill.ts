@@ -72,7 +72,10 @@ export function isGenerationStart(value: unknown): boolean {
   const delta = choice.delta
   if (!isRecord(delta)) return false
   if (typeof delta.content === "string" && delta.content.length > 0) return true
-  if ((Array.isArray(delta.content) && delta.content.length > 0) || (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0))
+  if (
+    (Array.isArray(delta.content) && delta.content.length > 0) ||
+    (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0)
+  )
     return true
   if (typeof delta.reasoning_content === "string" && delta.reasoning_content.length > 0) return true
   if (typeof delta.reasoning === "string" && delta.reasoning.length > 0) return true
@@ -184,10 +187,12 @@ export function ssePrefillTransform(tracker: PrefillTracker): TransformStream<Ui
 }
 
 /**
- * Readable-side wrapper that forwards chunks 1:1 and runs `onCancel` when
- * the consumer cancels (e.g. Stop aborts the request). A `TransformStream`
- * has no cancel hook and `flush` never runs on cancel, so without this a
- * cancelled stream never emits `done` and the bar lingers until the stale guard.
+ * Readable-side wrapper that forwards chunks 1:1 and runs `onCancel` when the
+ * stream ends abnormally — the consumer cancels (e.g. Stop aborts the request)
+ * or the upstream errors (e.g. the connection drops mid-prefill). A
+ * `TransformStream` has no cancel hook and `flush` only runs on a normal close,
+ * so without this a cancelled or errored stream never emits `done` and the bar
+ * lingers until the stale guard.
  */
 export function finishOnCancel(stream: ReadableStream<Uint8Array>, onCancel: () => void): ReadableStream<Uint8Array> {
   const reader = stream.getReader()
@@ -200,7 +205,13 @@ export function finishOnCancel(stream: ReadableStream<Uint8Array>, onCancel: () 
         if (done) controller.close()
         else controller.enqueue(value)
       } catch (err) {
-        if (!cancelled) controller.error(err)
+        // The upstream errored (e.g. the connection dropped mid-prefill): finish
+        // the tracker like the cancel path so a shown bar is cleared, then surface
+        // the error. handleEnd is idempotent, so a racing cancel is harmless.
+        if (!cancelled) {
+          onCancel()
+          controller.error(err)
+        }
       }
     },
     async cancel(reason) {

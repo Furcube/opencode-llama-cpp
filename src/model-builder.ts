@@ -1,5 +1,6 @@
 import type { Model } from "@opencode/schema/model"
 import type { Provider } from "@opencode/schema/provider"
+import { errorMessage } from "./api/client.ts"
 import type { ModelEntry } from "./api/endpoints.ts"
 import { MODEL_PROBE_CONCURRENCY } from "./constants.ts"
 import { effortVariants, nonReasoningBody } from "./reasoning.ts"
@@ -113,13 +114,14 @@ function toModelInfo(
   }
 }
 
-/** Build model definitions via per-mode resolvers; skip embeddings, apply filter/sortBy. Resolution is bounded-concurrent (not ~N × request timeout). */
+/** Build model definitions via per-mode resolvers; skip embeddings, apply filter/sortBy. Resolution is bounded-concurrent (not ~N × request timeout). `log` (when given) surfaces models dropped by a resolver failure instead of dropping them silently. */
 export async function buildModels(
   providerID: string,
   entries: readonly ModelEntry[],
   behavior: Pick<CoreBehavior, "mode" | "resolveModel">,
   config: PluginConfig,
   overrides: Record<string, ModelOverride>,
+  log?: (message: string) => void,
 ): Promise<{ models: ModelInfoInput[]; extra: Record<string, ModelExtra> }> {
   const deduped = selectEntries(entries, config)
   const resolved = await mapWithConcurrency(
@@ -131,7 +133,10 @@ export async function buildModels(
         const res = await behavior.resolveModel(entry.id)
         const override = findOverrideForModel(overrides, entry.id)
         return toModelInfo(res, entry, providerID, behavior, config, override)
-      } catch {
+      } catch (err) {
+        // Resolvers degrade by design, so a throw here is unexpected — surface it
+        // instead of dropping the model silently.
+        log?.(`model '${entry.id}' skipped: resolution failed (${errorMessage(err)})`)
         return undefined
       }
     },

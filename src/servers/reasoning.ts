@@ -46,7 +46,12 @@ async function detectBooleanFromList(
 }
 
 async function detectSwapReasoning(client: LlamaApiClient, modelId: string): Promise<Sourced<boolean> | undefined> {
-  return detectBooleanFromList(client, modelId, (entry) => entry?.meta?.llamaswap?.supports_reasoning, "meta.llamaswap.supports_reasoning")
+  return detectBooleanFromList(
+    client,
+    modelId,
+    (entry) => entry?.meta?.llamaswap?.supports_reasoning,
+    "meta.llamaswap.supports_reasoning",
+  )
 }
 
 async function detectFlagReasoning(client: LlamaApiClient, modelId: string): Promise<Sourced<boolean> | undefined> {

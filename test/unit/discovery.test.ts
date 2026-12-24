@@ -163,6 +163,23 @@ describe("buildModels", () => {
     expect(Object.keys(extra).toSorted()).toEqual(["dup", "other"])
   })
 
+  it("logs and skips a model whose resolution throws", async () => {
+    const logged: string[] = []
+    const behavior = {
+      mode: "generic" as const,
+      resolveModel: async () => {
+        throw new Error("boom")
+      },
+    }
+    const { models } = await buildModels("p", [{ id: "m1" }] as never[], behavior, configFor(), {}, (message) =>
+      logged.push(message),
+    )
+    expect(models).toHaveLength(0)
+    expect(logged).toHaveLength(1)
+    expect(logged[0]).toContain("m1")
+    expect(logged[0]).toContain("boom")
+  })
+
   it("builds definitions from a llama.cpp server", async () => {
     const behavior = behaviorForRouter((url) => {
       if (url.includes("/props?model=")) return { body: LLAMA_PROPS }
