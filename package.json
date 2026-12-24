@@ -41,6 +41,7 @@
     "test:e2e": "vitest run --config vitest.e2e.config.ts",
     "verify": "node scripts/verify-server.ts",
     "dist": "node scripts/dist.ts",
+    "setversion": "node scripts/set-version.ts",
     "test:watch": "vitest",
     "validate": "npm run typecheck && npm run lint && npm run format:check && npm run test"
   },
