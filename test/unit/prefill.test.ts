@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 import type { Plugin } from "@opencode/plugin"
 import type { ServerState } from "../../src/discovery"
 import {
+  finishOnCancel,
   isGenerationStart,
   parsePromptProgress,
   PrefillTracker,
@@ -188,6 +189,54 @@ describe("ssePrefillTransform", () => {
     expect(out).toBe(chunks.join(""))
     expect(emitted).toHaveLength(2)
     expect(emitted[1]!.done).toBe(true)
+  })
+})
+
+describe("finishOnCancel", () => {
+  it("emits done and cancels the upstream when the consumer cancels mid-stream", async () => {
+    const emitted: PrefillEventData[] = []
+    const t = tracker(0, emitted, { now: 0 })
+    let upstreamCancelled = false
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(line(pp(100, 0, 50, 10))))
+        // Stays open: no close, so only cancel can end the stream.
+      },
+      cancel() {
+        upstreamCancelled = true
+      },
+    })
+    const reader = finishOnCancel(source.pipeThrough(ssePrefillTransform(t)), () => t.handleEnd()).getReader()
+    const first = await reader.read()
+    expect(first.done).toBe(false)
+    expect(new TextDecoder().decode(first.value!)).toBe(line(pp(100, 0, 50, 10)))
+    await reader.cancel("stop")
+    expect(upstreamCancelled).toBe(true)
+    // One progress emit, then exactly one done from the cancel.
+    expect(emitted).toHaveLength(2)
+    expect(emitted[1]!.done).toBe(true)
+  })
+
+  it("forwards bytes and emits done via flush on normal close, without onCancel", async () => {
+    const emitted: PrefillEventData[] = []
+    const t = tracker(0, emitted, { now: 0 })
+    let cancelled = false
+    const chunks = [line(pp(100, 0, 100, 10)), line({ choices: [{ delta: { content: "hi" } }] })]
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk))
+        controller.close()
+      },
+    })
+    const out = await new Response(
+      finishOnCancel(source.pipeThrough(ssePrefillTransform(t)), () => {
+        cancelled = true
+        t.handleEnd()
+      }),
+    ).text()
+    expect(out).toBe(chunks.join(""))
+    expect(cancelled).toBe(false)
+    expect(emitted.at(-1)!.done).toBe(true)
   })
 })
 

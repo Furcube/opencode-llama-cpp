@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
   "name": "opencode-plugin-llama-cpp",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "OpenCode plugin for llama.cpp servers: model discovery, context/multimodal detection, auto-load, and model lifecycle management.",
   "type": "module",
   "engines": {

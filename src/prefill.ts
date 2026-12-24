@@ -183,6 +183,34 @@ export function ssePrefillTransform(tracker: PrefillTracker): TransformStream<Ui
   })
 }
 
+/**
+ * Readable-side wrapper that forwards chunks 1:1 and runs `onCancel` when
+ * the consumer cancels (e.g. Stop aborts the request). A `TransformStream`
+ * has no cancel hook and `flush` never runs on cancel, so without this a
+ * cancelled stream never emits `done` and the bar lingers until the stale guard.
+ */
+export function finishOnCancel(stream: ReadableStream<Uint8Array>, onCancel: () => void): ReadableStream<Uint8Array> {
+  const reader = stream.getReader()
+  let cancelled = false
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read()
+        if (cancelled) return
+        if (done) controller.close()
+        else controller.enqueue(value)
+      } catch (err) {
+        if (!cancelled) controller.error(err)
+      }
+    },
+    async cancel(reason) {
+      cancelled = true
+      onCancel()
+      await reader.cancel(reason).catch(() => {})
+    },
+  })
+}
+
 /** Narrow deps for `wirePrefill`: the discovery manager (managed-provider check), the gate threshold, and the logger. */
 export interface PrefillDeps {
   manager: Pick<DiscoveryManager, "stateFor">
@@ -215,11 +243,14 @@ export async function wirePrefill(ctx: SetupContext, deps: PrefillDeps): Promise
           }
         },
       })
-      event.response = new Response(response.body.pipeThrough(ssePrefillTransform(tracker)), {
-        status: response.status,
-        statusText: response.statusText,
-        headers: response.headers,
-      })
+      event.response = new Response(
+        finishOnCancel(response.body.pipeThrough(ssePrefillTransform(tracker)), () => tracker.handleEnd()),
+        {
+          status: response.status,
+          statusText: response.statusText,
+          headers: response.headers,
+        },
+      )
     })
     return async () => {
       abort.abort()
