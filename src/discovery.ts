@@ -1,50 +1,15 @@
-import type { Model } from "@opencode/schema/model"
-import type { Provider } from "@opencode/schema/provider"
 import { errorMessage, LlamaApiClient } from "./api/client.ts"
-import { ENDPOINT_PREFIX, MODEL_PROBE_CONCURRENCY } from "./constants.ts"
-import type { ModelEntry } from "./api/endpoints.ts"
-import { effortVariants, nonReasoningBody } from "./reasoning.ts"
-import {
-  behaviorFor,
-  isEmbeddingModel,
-  type BehaviorOptions,
-  type ModelStatus,
-  type ServerBehavior,
-} from "./servers/behavior.ts"
+import { buildModels, type ModelExtra, type ModelInfoInput } from "./model-builder.ts"
+import { buildProviderInfo, providerIdFor, type ProviderInfoInput } from "./provider-info.ts"
+import { behaviorFor, type BehaviorOptions, type CoreBehavior } from "./servers/behavior.ts"
 import { probeServer, type ServerHealth, type ServerMode } from "./servers/detect.ts"
-import { mapWithConcurrency } from "./utils/concurrency.ts"
-import { coerceServerPositiveInt } from "./utils/numbers.ts"
-import { findOverrideForModel } from "./utils/overrides.ts"
-import { normalizeServerUrl } from "./utils/urls.ts"
-import { uniqueId } from "./utils/unique-id.ts"
 import type { ModelOverride, PluginConfig, ServerConfig } from "./types.ts"
+import { uniqueId } from "./utils/unique-id.ts"
 
-/** Host does not decode branded IDs at runtime; cast plain strings at construction (exactly `ID.make()` values). */
-type ProviderID = Provider.ID
-type ModelID = Model.ID
-const asProviderID = (value: string) => value as ProviderID
-const asModelID = (value: string) => value as ModelID
+export { baseURLFor, buildProviderInfo, providerIdFor, slugify, type ProviderInfoInput } from "./provider-info.ts"
+export { buildModels, type ModelExtra, type ModelInfoInput } from "./model-builder.ts"
 
-/** Discovery (after local.ts): probe + per-mode resolvers build the inventory; hash-diffed reloads; last-known-good survives outages; servers are independent. */
-
-export type ProviderInfoInput = Provider.Info
-export type ModelInfoInput = Model.Info
-
-/** Plugin-side per-model extras (field provenance, load status, output cap); excluded from the inventory hash so source-only changes don't reload. */
-export interface ModelExtra {
-  status: ModelStatus
-  contextSource: string
-  toolsSource: string
-  inputSource: string
-  reasoning: boolean
-  reasoningSource: string
-  levelsSource: string
-  outputCapSource: "override.maxTokens" | "config.maxOutputTokens"
-  nameOverride: boolean
-  /** Parallel-slot capacity from `/props` `total_slots`, or the router preset `--parallel`; `undefined` when unreported. */
-  slots: number | undefined
-  slotsSource: string
-}
+/** Discovery: probe + per-mode resolvers build the inventory; hash-diffed reloads; last-known-good survives outages; servers are independent. */
 
 /** Mutable discovery state for one server. */
 export interface ServerState {
@@ -64,43 +29,6 @@ export interface ServerState {
   failing: boolean
 }
 
-/** Lower-case a server name into a provider-ID-safe slug. */
-export function slugify(name: string): string {
-  const slug = name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-  return slug.length > 0 ? slug : "server"
-}
-
-/** Provider ID for a server: `llama-cpp-<slug>`. */
-export function providerIdFor(name: string): string {
-  return `llama-cpp-${slugify(name)}`
-}
-
-/** OpenAI-compatible base URL for a server (always carries `/v1`). */
-export function baseURLFor(url: string): string {
-  // Shared normalizer so provider/client base URLs never drift (`http://h//v1` → `http://h/v1`).
-  return `${normalizeServerUrl(url)}${ENDPOINT_PREFIX}`
-}
-
-/** Build the provider record for a server (settings follow local.ts). */
-export function buildProviderInfo(server: ServerConfig, providerID: string): ProviderInfoInput {
-  const headers = Object.keys(server.headers).length > 0 ? { ...server.headers } : undefined
-  return {
-    id: asProviderID(providerID),
-    name: `llama.cpp (${server.name})`,
-    activation: "enabled",
-    package: "@opencode/ai/providers/openai-compatible",
-    settings: {
-      baseURL: baseURLFor(server.url),
-      apiKey: server.apiKey ?? "",
-      provider: providerID,
-    },
-    ...(headers ? { headers } : {}),
-  }
-}
-
 /** Behavior options derived from plugin config and the effective override map. */
 export function behaviorOptions(config: PluginConfig, overrides?: Record<string, ModelOverride>): BehaviorOptions {
   return {
@@ -117,7 +45,7 @@ function behaviorForState(
   config: PluginConfig,
   client: LlamaApiClient,
   mode: ServerMode = state.mode,
-): ServerBehavior {
+): CoreBehavior {
   return behaviorFor(mode, client, behaviorOptions(config, mergedOverrides(config, state.server)))
 }
 
@@ -129,89 +57,6 @@ export function mergedOverrides(config: PluginConfig, server: ServerConfig): Rec
     merged[key] = { ...merged[key], ...serverOverride }
   }
   return merged
-}
-
-/** Build model definitions via per-mode resolvers; skip embeddings, apply filter/sortBy. Resolution is bounded-concurrent (not ~N × request timeout). */
-export async function buildModels(
-  providerID: string,
-  entries: readonly ModelEntry[],
-  behavior: ServerBehavior,
-  config: PluginConfig,
-  overrides: Record<string, ModelOverride>,
-): Promise<{ models: ModelInfoInput[]; extra: Record<string, ModelExtra> }> {
-  const filter = config.filter.map((entry) => entry.toLowerCase())
-  // Dedupe synchronously, before async resolution (concurrent check/add would race);
-  // first *eligible* entry wins — embedding/filter checks run first.
-  const seen = new Set<string>()
-  const deduped: ModelEntry[] = []
-  for (const entry of entries) {
-    if (isEmbeddingModel(entry)) continue
-    if (filter.length > 0 && !filter.some((needle) => entry.id.toLowerCase().includes(needle))) continue
-    if (seen.has(entry.id)) continue
-    seen.add(entry.id)
-    deduped.push(entry)
-  }
-  const resolved = await mapWithConcurrency(
-    deduped,
-    MODEL_PROBE_CONCURRENCY,
-    async (entry): Promise<{ model: ModelInfoInput; extra: ModelExtra } | undefined> => {
-      try {
-        // One pass per model (provenance + live status); a failing model is skipped, not fatal to the pass.
-        const res = await behavior.resolveModel(entry.id)
-        const override = findOverrideForModel(overrides, entry.id)
-        const outputCap = override?.maxTokens ?? config.maxOutputTokens
-        return {
-          model: {
-            id: asModelID(entry.id),
-            modelID: asModelID(entry.id),
-            providerID: asProviderID(providerID),
-            name: override?.name ?? entry.id,
-            type: "chat",
-            capabilities: {
-              tools: res.tools.value ?? false,
-              input: res.capabilities.value,
-              output: ["text"],
-            },
-            variants: effortVariants(res.reasoningLevels.value),
-            // Non-reasoning: thinking-disabled kwargs; reasoning: effort variants. Generic gets neither (llama.cpp-specific kwargs, reasoning defaults false).
-            ...(res.reasoning.value || behavior.mode === "generic" ? {} : { body: nonReasoningBody() }),
-            limit: {
-              context: res.contextSize.value,
-              output: Math.max(1, Math.min(outputCap, res.contextSize.value)),
-            },
-            cost: [],
-            status: "active",
-            enabled: true,
-            time: { released: entry.created !== undefined ? toReleasedMs(entry.created) : 0 },
-            compatibility: { reasoningField: "reasoning_content" },
-          },
-          extra: {
-            status: res.status,
-            contextSource: res.contextSize.source,
-            toolsSource: res.tools.source,
-            inputSource: res.capabilities.source,
-            reasoning: res.reasoning.value,
-            reasoningSource: res.reasoning.source,
-            levelsSource: res.reasoningLevels.source,
-            outputCapSource: override?.maxTokens !== undefined ? "override.maxTokens" : "config.maxOutputTokens",
-            nameOverride: override?.name !== undefined,
-            slots: res.slots.value,
-            slotsSource: res.slots.source,
-          },
-        }
-      } catch {
-        return undefined
-      }
-    },
-  )
-  const kept = resolved.filter((r): r is { model: ModelInfoInput; extra: ModelExtra } => r !== undefined)
-  // Explicit locale: model sort order must not depend on the host's locale.
-  kept.sort((a, b) =>
-    config.sortBy === "desc" ? b.model.id.localeCompare(a.model.id, "en") : a.model.id.localeCompare(b.model.id, "en"),
-  )
-  const extra: Record<string, ModelExtra> = {}
-  for (const r of kept) extra[r.model.id] = r.extra
-  return { models: kept.map((r) => r.model), extra }
 }
 
 /** Inventory hash: only reload-relevant fields (excludes health and `time.released`, which some servers stamp per request). */
@@ -232,15 +77,8 @@ function hashOf(mode: ServerMode, models: readonly ModelInfoInput[]): string {
   ])
 }
 
-/** Model `created` values are seconds; guard against ms-reporting servers.
- * Malformed `created` (strings, non-positive) degrades to 0. */
-function toReleasedMs(created: number): number {
-  const normalized = coerceServerPositiveInt(created)
-  if (normalized === undefined) return 0
-  return normalized > 1e12 ? normalized : normalized * 1000
-}
-
-function emptyState(server: ServerConfig, providerID: string): ServerState {
+/** Fresh empty state for one server (used by `DiscoveryManager` and tests). */
+export function createEmptyState(server: ServerConfig, providerID: string): ServerState {
   return {
     server,
     providerID,
@@ -262,7 +100,7 @@ export async function discoverInto(
   client: LlamaApiClient,
   log: (message: string) => void,
 ): Promise<boolean> {
-  // Every pass refetches (FAILED fetch keeps last-known-good, see modelsFailed).
+  // Every pass refetches; a failed fetch keeps last-known-good (see `modelsFailed`).
   client.invalidateCaches()
   // Log-once-per-outage, explicit servers only (default probe stays quiet).
   const markFailing = (reason: string) => {
@@ -323,15 +161,17 @@ export interface DiscoveryManagerOptions {
   onChange?: () => void | Promise<void>
 }
 
-/** Per-server discovery state + polling loop: `discoverAll()` → register transform → `start()`. */
+
+/** Per-server discovery state + polling loop. Servers are probed in parallel; each settles independently. */
 export class DiscoveryManager {
   private readonly config: PluginConfig
   private readonly states = new Map<string, ServerState>()
   private readonly clients = new Map<string, LlamaApiClient>()
   private readonly options: DiscoveryManagerOptions
   private timer: ReturnType<typeof setInterval> | undefined
-  private passPromise: Promise<boolean> | undefined
-  private pollPromise: Promise<boolean> | undefined
+  private readonly inFlight = new Map<string, { promise: Promise<boolean>; notify: boolean }>()
+  private notifyPromise: Promise<void> | undefined
+  private notifyQueued = false
   private reloadPending = false
   private stopped = false
 
@@ -341,7 +181,7 @@ export class DiscoveryManager {
     const usedIDs = new Set<string>()
     for (const server of servers) {
       const providerID = uniqueId(providerIdFor(server.name), usedIDs) // unique even if config names repeat
-      const state = emptyState(server, providerID)
+      const state = createEmptyState(server, providerID)
       this.states.set(providerID, state) // keyed by providerID (unique), never URL
       this.clients.set(
         providerID,
@@ -364,70 +204,107 @@ export class DiscoveryManager {
     return this.states.get(providerID)
   }
 
-  /**
-   * Behavior resolver for a server state, built from the latest detected
-   * mode. Undefined when the provider is not managed by the plugin.
-   */
-  behaviorFor(providerID: string): ServerBehavior | undefined {
+  /** Behavior resolver for a server state, built from the latest detected mode. Undefined when the provider is not managed. */
+  behaviorFor(providerID: string): CoreBehavior | undefined {
     const state = this.stateFor(providerID)
     const client = state && this.clients.get(providerID)
     if (!state || !client) return undefined
     return behaviorForState(state, this.config, client)
   }
 
-  /** Initial discovery pass; safe to call before registering transforms. */
+  /** Await a pass over every server (no `onChange` of its own); each server settles independently. Joining an in-flight notify-enabled pass awaits that pass's reload. */
   async discoverAll(): Promise<readonly ServerState[]> {
-    await this.runPass()
+    await Promise.all(this.state().map((state) => this.discoverServer(state, false)))
     return this.state()
   }
 
-  /** One discovery pass over all servers, coalesced while in flight. */
-  private runPass(): Promise<boolean> {
-    if (this.passPromise) return this.passPromise
-    this.passPromise = (async () => {
-      try {
-        const results = await Promise.all(this.state().map((state) => this.discover(state)))
-        return results.some(Boolean)
-      } finally {
-        this.passPromise = undefined
-      }
-    })()
-    return this.passPromise
+  /** Fire one pass per server without waiting; each settles independently, propagating `onChange` as soon as its inventory changes. */
+  discoverAny(): void {
+    void Promise.allSettled(this.state().map((state) => this.discoverServer(state, true)))
+    // A reload dropped by stop() retries on the immediate pass, not the next tick.
+    void this.retryPendingReload()
   }
 
-  /** One polling pass (true when any inventory changed). Coalesced: concurrent callers share one promise, so `onChange` fires once. */
-  poll(): Promise<boolean> {
-    if (this.pollPromise) return this.pollPromise
-    this.pollPromise = (async () => {
+  /** One pass per server (true when any inventory changed); concurrent callers share each server's in-flight pass. */
+  async poll(): Promise<boolean> {
+    const pendingBefore = this.reloadPending
+    const results = await Promise.all(this.state().map((state) => this.discoverServer(state, true)))
+    const changed = results.some(Boolean)
+    // A reload dropped before this pass (stop() or a failed onChange) retries even
+    // when this pass changed nothing; a failure during this pass retries next time.
+    if (pendingBefore && this.reloadPending) await this.notifyChange()
+    return changed
+  }
+
+  /** Retry a dropped reload; a no-op when nothing is pending. */
+  private retryPendingReload(): Promise<void> {
+    return this.reloadPending ? this.notifyChange() : Promise.resolve()
+  }
+
+  /** One coalesced pass for a server; `onChange` fires as soon as this server's inventory changes. */
+  private discoverServer(state: ServerState, notify: boolean): Promise<boolean> {
+    const existing = this.inFlight.get(state.providerID)
+    if (existing) {
+      // A joining caller that wants notification upgrades the in-flight pass,
+      // so a notify:false starter (discoverAll) cannot swallow a poll's reload.
+      if (notify) existing.notify = true
+      return existing.promise
+    }
+    const entry: { promise: Promise<boolean>; notify: boolean } = {
+      promise: undefined as never,
+      notify,
+    }
+    entry.promise = (async () => {
       try {
-        const changed = await this.runPass()
-        if (changed || this.reloadPending) {
-          if (this.stopped) {
-            // stop() during an in-flight poll: don't reload; keep pending (hash already updated, so it would otherwise never re-report) for a later start().
-            this.reloadPending = true
-          } else {
-            // Failed onChange stays pending: hash already updated, so the change would otherwise never re-report.
-            try {
-              await this.options.onChange?.()
-              this.reloadPending = false
-            } catch (err) {
-              this.reloadPending = true
-              this.options.log?.(`provider reload failed: ${errorMessage(err)}`)
-            }
-          }
-        }
+        const changed = await this.discover(state)
+        if (changed && entry.notify) await this.notifyChange()
         return changed
       } finally {
-        this.pollPromise = undefined
+        if (this.inFlight.get(state.providerID) === entry) this.inFlight.delete(state.providerID)
       }
     })()
-    return this.pollPromise
+    this.inFlight.set(state.providerID, entry)
+    return entry.promise
   }
 
-  /** Start the polling loop; an already-running loop is replaced. */
+  /** Serialized `onChange`: requests during a flight queue one more run, so a change is never lost. Dropped reloads (stop/failure) stay pending. */
+  private notifyChange(): Promise<void> {
+    if (this.notifyPromise) {
+      this.notifyQueued = true
+      return this.notifyPromise
+    }
+    const run = (async () => {
+      do {
+        this.notifyQueued = false
+        if (this.stopped) {
+          this.reloadPending = true
+          break
+        }
+        try {
+          await this.options.onChange?.()
+          this.reloadPending = false
+        } catch (err) {
+          this.reloadPending = true
+          try {
+            this.options.log?.(`provider reload failed: ${errorMessage(err)}`)
+          } catch {
+            // A throwing logger must not reject the pass or mask the pending retry.
+          }
+        }
+      } while (this.notifyQueued)
+    })()
+    this.notifyPromise = run
+    void run.finally(() => {
+      if (this.notifyPromise === run) this.notifyPromise = undefined
+    })
+    return run
+  }
+
+  /** Start the polling loop with an immediate pass; an already-running loop is replaced. */
   start(intervalMs: number): void {
     this.stop()
     this.stopped = false
+    this.discoverAny()
     this.timer = setInterval(() => {
       void this.poll().catch(() => {}) // stray throws must not become unhandled rejections
     }, intervalMs)
@@ -449,10 +326,7 @@ export class DiscoveryManager {
   }
 }
 
-/**
- * Minimal structural view of the plugin provider editor, so the transform
- * body can be shared and unit-tested without importing host internals.
- */
+/** Minimal structural view of the plugin provider editor, so the transform body can be shared and unit-tested without importing host internals. */
 export interface ProviderEditorLike {
   /** The host returns a `ProviderRecord`; only truthiness is used here. */
   get(providerID: string): unknown

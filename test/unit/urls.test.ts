@@ -44,21 +44,18 @@ describe("isValid", () => {
 
 describe("normalizeServerUrl", () => {
   it("trims and strips trailing slashes", () => {
-    // Moved from client.test.ts when the normalizeBaseUrl alias was removed
-    // (the client uses this normalizer directly — R-7 lockstep).
     expect(normalizeServerUrl("  http://127.0.0.1:8080/ ")).toBe("http://127.0.0.1:8080")
     expect(normalizeServerUrl("http://127.0.0.1:8080///")).toBe("http://127.0.0.1:8080")
   })
 
-  it("strips trailing /v1 case-insensitively (L6)", () => {
+  it("strips trailing /v1 case-insensitively", () => {
     expect(normalizeServerUrl("http://127.0.0.1:8080/v1")).toBe("http://127.0.0.1:8080")
     expect(normalizeServerUrl("http://127.0.0.1:8080/V1/")).toBe("http://127.0.0.1:8080")
     expect(normalizeServerUrl("http://127.0.0.1:8080/proxy/v1")).toBe("http://127.0.0.1:8080/proxy")
-    // Other path prefixes are kept untouched.
     expect(normalizeServerUrl("http://127.0.0.1:8080/proxy")).toBe("http://127.0.0.1:8080/proxy")
   })
 
-  it("strips repeated trailing /v1 (issue 8)", () => {
+  it("strips repeated trailing /v1", () => {
     expect(normalizeServerUrl("http://h/v1/v1")).toBe("http://h")
     expect(normalizeServerUrl("http://h/v1")).toBe("http://h")
     expect(normalizeServerUrl("http://h/v1///")).toBe("http://h")
@@ -71,13 +68,14 @@ describe("normalizeServerUrl", () => {
     expect(normalizeServerUrl("http://h/api//v1")).toBe("http://h/api")
     expect(normalizeServerUrl("http://h//V1")).toBe("http://h")
     expect(normalizeServerUrl("http://h/api///v1")).toBe("http://h/api")
+    expect(normalizeServerUrl("http://h/v1//v1")).toBe("http://h")
+    expect(normalizeServerUrl("http://h//v1//v1")).toBe("http://h")
   })
 
   it("lowercases scheme and host even when the pathname is unchanged", () => {
     expect(normalizeServerUrl("HTTP://EXAMPLE.COM")).toBe("http://example.com")
     expect(normalizeServerUrl("HTTP://EXAMPLE.COM/proxy")).toBe("http://example.com/proxy")
     expect(normalizeServerUrl("https://EXAMPLE.COM:8080/proxy")).toBe("https://example.com:8080/proxy")
-    // Path case is preserved; only scheme/host are normalized.
     expect(normalizeServerUrl("HTTP://EXAMPLE.COM/Proxy")).toBe("http://example.com/Proxy")
     expect(normalizeServerUrl("HTTP://EXAMPLE.COM/V1")).toBe("http://example.com")
   })
@@ -86,7 +84,6 @@ describe("normalizeServerUrl", () => {
     expect(normalizeServerUrl("http://h/?x=1")).toBe("http://h")
     expect(normalizeServerUrl("http://h/#frag")).toBe("http://h")
     expect(normalizeServerUrl("http://h/proxy?x=1#frag")).toBe("http://h/proxy")
-    // Credentials still round-trip when a query/fragment is dropped.
     expect(normalizeServerUrl("http://user:pass@h:8080/?x=1")).toBe("http://user:pass@h:8080")
   })
 

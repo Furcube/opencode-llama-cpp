@@ -1,8 +1,4 @@
-/**
- * E2E global setup: prints the mode banner once (main process). The sanity
- * mock itself is installed per-worker by setup.ts (globalSetup runs in the
- * main process and cannot stub fetch inside test workers).
- */
+/** E2E global setup: prints the mode banner once (main process). The sanity mock itself is installed per-worker by setup.ts. */
 export default function e2eGlobalSetup(): void {
   const url = process.env.LLAMA_E2E_URL?.trim()
   if (url) {

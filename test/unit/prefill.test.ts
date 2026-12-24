@@ -1,0 +1,261 @@
+import { describe, expect, it } from "vitest"
+import type { Plugin } from "@opencode/plugin"
+import type { ServerState } from "../../src/discovery"
+import {
+  isGenerationStart,
+  parsePromptProgress,
+  PrefillTracker,
+  ssePrefillTransform,
+  wirePrefill,
+  type PrefillEventData,
+} from "../../src/prefill"
+import { createRecordingSessionHook } from "./fixtures"
+
+const line = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`
+
+const pp = (total: number, cache: number, processed: number, timeMs: number) => ({
+  prompt_progress: { total, cache, processed, time_ms: timeMs },
+})
+
+function tracker(significantTokens: number, emitted: PrefillEventData[], clock: { now: number }) {
+  return new PrefillTracker({
+    sessionID: "ses_1",
+    significantTokens,
+    now: () => clock.now,
+    emit: (data) => emitted.push(data),
+  })
+}
+
+describe("parsePromptProgress", () => {
+  it("normalizes a prompt_progress block, defaulting missing numbers", () => {
+    expect(parsePromptProgress({ prompt_progress: { total: 100, processed: 40 } })).toEqual({
+      total: 100,
+      cache: 0,
+      processed: 40,
+      timeMs: 0,
+    })
+    expect(parsePromptProgress({ prompt_progress: { total: 100, cache: 10, processed: 40, time_ms: 25 } })).toEqual({
+      total: 100,
+      cache: 10,
+      processed: 40,
+      timeMs: 25,
+    })
+  })
+
+  it("rejects payloads without a numeric total", () => {
+    expect(parsePromptProgress({})).toBeUndefined()
+    expect(parsePromptProgress({ prompt_progress: { cache: 1 } })).toBeUndefined()
+    expect(parsePromptProgress({ prompt_progress: "nope" })).toBeUndefined()
+    expect(parsePromptProgress(null)).toBeUndefined()
+  })
+})
+
+describe("isGenerationStart", () => {
+  it("detects content, reasoning, tool calls, and finish reasons", () => {
+    expect(isGenerationStart({ choices: [{ delta: { content: "hi" } }] })).toBe(true)
+    expect(isGenerationStart({ choices: [{ delta: { reasoning_content: "thinking" } }] })).toBe(true)
+    expect(isGenerationStart({ choices: [{ delta: { tool_calls: [{ id: "1" }] } }] })).toBe(true)
+    expect(isGenerationStart({ choices: [{ finish_reason: "stop", delta: {} }] })).toBe(true)
+    expect(isGenerationStart({ choices: [{ delta: { content: "" } }] })).toBe(false)
+    expect(isGenerationStart({ choices: [{ delta: { content: [] } }] })).toBe(false)
+    expect(isGenerationStart({ choices: [{ delta: { tool_calls: [] } }] })).toBe(false)
+    expect(isGenerationStart({ choices: [{ finish_reason: "", delta: {} }] })).toBe(false)
+    expect(isGenerationStart({ prompt_progress: { total: 1 } })).toBe(false)
+    expect(isGenerationStart(null)).toBe(false)
+  })
+})
+
+describe("PrefillTracker gate", () => {
+  it("emits immediately when uncached work exceeds the threshold", () => {
+    const emitted: PrefillEventData[] = []
+    const t = tracker(1024, emitted, { now: 1000 })
+    t.handleLine(line(pp(5000, 0, 100, 10)))
+    expect(emitted).toHaveLength(1)
+    expect(emitted[0]).toMatchObject({ sessionID: "ses_1", total: 5000, processed: 100, done: false, at: 1000 })
+  })
+
+  it("counts cache out of the threshold (follow-up starting mostly cached)", () => {
+    const emitted: PrefillEventData[] = []
+    const clock = { now: 1000 }
+    const t = tracker(1024, emitted, clock)
+    // 5000 total but 4500 cached: only 500 uncached tokens of real work.
+    t.handleLine(line(pp(5000, 4500, 4600, 10)))
+    expect(emitted).toHaveLength(0)
+    clock.now = 1301
+    t.handleLine(line(pp(5000, 4500, 4700, 20)))
+    expect(emitted).toHaveLength(1)
+    expect(emitted[0]!.processed).toBe(4700)
+  })
+
+  it("emits after the 300 ms time gate when below the threshold", () => {
+    const emitted: PrefillEventData[] = []
+    const clock = { now: 0 }
+    const t = tracker(1024, emitted, clock)
+    t.handleLine(line(pp(200, 0, 50, 10)))
+    clock.now = 300
+    t.handleLine(line(pp(200, 0, 100, 20)))
+    expect(emitted).toHaveLength(0)
+    clock.now = 301
+    t.handleLine(line(pp(200, 0, 150, 30)))
+    expect(emitted).toHaveLength(1)
+  })
+
+  it("emits done at finish when the time gate elapsed with only one progress line", () => {
+    const emitted: PrefillEventData[] = []
+    const clock = { now: 0 }
+    const t = tracker(1024, emitted, clock)
+    t.handleLine(line(pp(200, 0, 100, 10)))
+    clock.now = 1000
+    t.handleLine(line({ choices: [{ delta: { content: "answer" } }] }))
+    expect(emitted).toHaveLength(1)
+    expect(emitted[0]!.done).toBe(true)
+  })
+
+  it("never emits (not even done) for a short prefill that finishes below the gate", () => {
+    const emitted: PrefillEventData[] = []
+    const clock = { now: 0 }
+    const t = tracker(1024, emitted, clock)
+    t.handleLine(line(pp(200, 0, 100, 10)))
+    clock.now = 100
+    t.handleLine(line({ choices: [{ delta: { content: "answer" } }] }))
+    t.handleEnd()
+    expect(emitted).toHaveLength(0)
+  })
+
+  it("emits done on generation start and ignores later lines", () => {
+    const emitted: PrefillEventData[] = []
+    const t = tracker(1024, emitted, { now: 1000 })
+    t.handleLine(line(pp(5000, 0, 2500, 100)))
+    t.handleLine(line({ choices: [{ delta: { content: "answer" } }] }))
+    t.handleLine(line(pp(5000, 0, 5000, 200)))
+    expect(emitted).toHaveLength(2)
+    expect(emitted[1]).toMatchObject({ processed: 2500, done: true })
+  })
+
+  it("emits done at stream end when shown", () => {
+    const emitted: PrefillEventData[] = []
+    const t = tracker(1024, emitted, { now: 1000 })
+    t.handleLine(line(pp(5000, 0, 4000, 100)))
+    t.handleEnd()
+    expect(emitted).toHaveLength(2)
+    expect(emitted[1]!.done).toBe(true)
+  })
+
+  it("throttles progress emits to one per 100 ms", () => {
+    const emitted: PrefillEventData[] = []
+    const clock = { now: 0 }
+    const t = tracker(1024, emitted, clock)
+    t.handleLine(line(pp(5000, 0, 100, 10)))
+    clock.now = 50
+    t.handleLine(line(pp(5000, 0, 200, 20)))
+    clock.now = 120
+    t.handleLine(line(pp(5000, 0, 300, 30)))
+    expect(emitted.map((e) => e.processed)).toEqual([100, 300])
+  })
+
+  it("treats threshold 0 as no token gate", () => {
+    const emitted: PrefillEventData[] = []
+    const t = tracker(0, emitted, { now: 0 })
+    t.handleLine(line(pp(10, 0, 5, 1)))
+    expect(emitted).toHaveLength(1)
+  })
+
+  it("ignores malformed lines", () => {
+    const emitted: PrefillEventData[] = []
+    const t = tracker(0, emitted, { now: 0 })
+    t.handleLine("data: {not json\n")
+    t.handleLine(": comment\n")
+    expect(emitted).toHaveLength(0)
+  })
+})
+
+describe("ssePrefillTransform", () => {
+  it("forwards bytes unchanged while observing split SSE lines", async () => {
+    const emitted: PrefillEventData[] = []
+    const t = tracker(0, emitted, { now: 0 })
+    const chunks = [
+      `data: ${JSON.stringify(pp(100, 0, 50, 10))}`,
+      "\n\ndata: ",
+      `${JSON.stringify({ choices: [{ delta: { content: "hi" } }] })}\n\n`,
+    ]
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk))
+        controller.close()
+      },
+    })
+    const out = await new Response(source.pipeThrough(ssePrefillTransform(t))).text()
+    expect(out).toBe(chunks.join(""))
+    expect(emitted).toHaveLength(2)
+    expect(emitted[1]!.done).toBe(true)
+  })
+})
+
+function mockHost() {
+  const emitted: { name: string; data: unknown }[] = []
+  const hook = createRecordingSessionHook()
+  const ctx = {
+    rpc: {
+      register: async () => ({
+        events: {
+          emit: async (name: string, data: unknown) => {
+            emitted.push({ name, data })
+          },
+        },
+        dispose: async () => {},
+      }),
+    },
+    session: { hook: hook.hook },
+  }
+  return { ctx: ctx as unknown as Plugin.Context, hook, emitted }
+}
+
+const manager = {
+  stateFor: (id: string): ServerState | undefined => (id === "llama-cpp-test" ? ({} as ServerState) : undefined),
+}
+
+function responseEvent(body: string, overrides: Record<string, unknown> = {}) {
+  return {
+    sessionID: "ses_1",
+    agent: "build",
+    model: { providerID: "llama-cpp-test", id: "test-model" },
+    kind: "primary",
+    request: new Request("http://127.0.0.1:8080/v1/chat/completions", { method: "POST" }),
+    response: new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } }),
+    ...overrides,
+  }
+}
+
+describe("wirePrefill", () => {
+  it("taps managed SSE streams and forwards progress, leaving the body intact", async () => {
+    const { ctx, hook, emitted } = mockHost()
+    const cleanup = await wirePrefill(ctx, { manager, significantTokens: 0, log: () => {} })
+    const handler = hook.hooks.get("http.response") as (event: unknown) => void
+    const body = line(pp(100, 0, 50, 10)) + line({ choices: [{ delta: { content: "hi" } }] })
+    const event = responseEvent(body)
+    handler(event)
+    const out = await (event.response as Response).text()
+    expect(out).toBe(body)
+    expect(emitted.map((e) => e.name)).toEqual(["prefill", "prefill"])
+    expect(emitted[0]!.data).toMatchObject({ sessionID: "ses_1", processed: 50, done: false })
+    expect(emitted[1]!.data).toMatchObject({ done: true })
+    await cleanup()
+  })
+
+  it("skips title/generate kinds, unmanaged providers, and non-SSE responses", async () => {
+    const { ctx, hook, emitted } = mockHost()
+    await wirePrefill(ctx, { manager, significantTokens: 0, log: () => {} })
+    const handler = hook.hooks.get("http.response") as (event: unknown) => void
+    const body = line(pp(100, 0, 50, 10))
+    const title = responseEvent(body, { kind: "title" })
+    handler(title)
+    const other = responseEvent(body, { model: { providerID: "other", id: "m" } })
+    handler(other)
+    const json = responseEvent(body, {
+      response: new Response(body, { status: 200, headers: { "content-type": "application/json" } }),
+    })
+    handler(json)
+    expect(emitted).toHaveLength(0)
+    expect(title.response).toBeInstanceOf(Response)
+  })
+})

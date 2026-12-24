@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import type { Plugin } from "@opencode/plugin"
 import { wireCommands } from "../../src/commands.ts"
 import { DiscoveryManager } from "../../src/discovery.ts"
-import type { LifecycleDeps } from "../../src/lifecycle.ts"
+import type { PluginDeps } from "../../src/lifecycle.ts"
 import { configFor, makeDeps, routerServer } from "./fixtures.ts"
 import type { PluginConfig } from "../../src/types.ts"
 
@@ -65,7 +65,7 @@ describe("wireCommands", () => {
     routerServer()
     const config = configFor()
     const manager = await managerFor(config)
-    const deps: LifecycleDeps = makeDeps(manager, config)
+    const deps: PluginDeps = makeDeps(manager, config)
     const { ctx, state } = mockHost()
 
     await wireCommands(ctx, deps)
@@ -77,7 +77,7 @@ describe("wireCommands", () => {
     const { calls } = routerServer()
     const config = configFor()
     const manager = await managerFor(config)
-    const deps: LifecycleDeps = makeDeps(manager, config)
+    const deps: PluginDeps = makeDeps(manager, config)
     const { ctx, state } = mockHost()
     await wireCommands(ctx, deps)
     calls.length = 0
@@ -98,7 +98,7 @@ describe("wireCommands", () => {
     routerServer()
     const config = configFor()
     const manager = await managerFor(config)
-    const deps: LifecycleDeps = makeDeps(manager, config)
+    const deps: PluginDeps = makeDeps(manager, config)
     const { ctx, state } = mockHost()
     await wireCommands(ctx, deps)
 
@@ -118,6 +118,23 @@ describe("wireCommands", () => {
     expect(data.text).toContain("context:")
     expect(data.text).toContain("status:")
     expect(typeof data.at).toBe("number")
+  })
+
+  it("llama-diag reports current state without polling", async () => {
+    routerServer()
+    const config = configFor()
+    const manager = await managerFor(config)
+    const poll = vi.spyOn(manager, "poll")
+    const deps: PluginDeps = makeDeps(manager, config)
+    const { ctx, state } = mockHost()
+    await wireCommands(ctx, deps)
+
+    await state.commands
+      .find((c) => c.name === "llama-diag")!
+      .execute({ sessionID: "ses_1", prompt: { text: "" }, delivery: "steer" })
+
+    expect(poll).not.toHaveBeenCalled()
+    expect(state.emitted).toHaveLength(1)
   })
 
   it("logs a synchronous emit throw instead of rejecting llama-diag", async () => {
@@ -155,11 +172,72 @@ describe("wireCommands", () => {
     expect(logs.some((m) => m.includes("diagnostics emit failed") && m.includes("sync emit boom"))).toBe(true)
   })
 
+  it("logs an async emit rejection instead of rejecting llama-diag", async () => {
+    routerServer()
+    const config = configFor()
+    const manager = await managerFor(config)
+    const logs: string[] = []
+    const deps = makeDeps(manager, config, (m) => logs.push(m))
+    const commands: CommandDef[] = []
+    const ctx = {
+      rpc: {
+        register: async () => ({
+          events: {
+            emit: async () => {
+              throw new Error("async emit boom")
+            },
+          },
+          dispose: async () => {},
+        }),
+      },
+      command: {
+        transform: async (cb: (editor: { add: (def: CommandDef) => void }) => void) => {
+          cb({ add: (def) => commands.push(def) })
+          return { dispose: async () => {} }
+        },
+      },
+    } as unknown as Plugin.Context
+    await wireCommands(ctx, deps)
+
+    await expect(
+      commands
+        .find((c) => c.name === "llama-diag")!
+        .execute({ sessionID: "ses_1", prompt: { text: "" }, delivery: "steer" }),
+    ).resolves.toBeUndefined()
+    expect(logs.some((m) => m.includes("diagnostics emit failed") && m.includes("async emit boom"))).toBe(true)
+  })
+
+  it("disposes the RPC registration when command transform fails", async () => {
+    routerServer()
+    const config = configFor()
+    const manager = await managerFor(config)
+    const deps: PluginDeps = makeDeps(manager, config)
+    let rpcDisposed = false
+    const ctx = {
+      rpc: {
+        register: async () => ({
+          events: { emit: async () => {} },
+          dispose: async () => {
+            rpcDisposed = true
+          },
+        }),
+      },
+      command: {
+        transform: async () => {
+          throw new Error("transform boom")
+        },
+      },
+    } as unknown as Plugin.Context
+
+    await expect(wireCommands(ctx, deps)).rejects.toThrow("transform boom")
+    expect(rpcDisposed).toBe(true)
+  })
+
   it("disposes the command registration and the RPC registration", async () => {
     routerServer()
     const config = configFor()
     const manager = await managerFor(config)
-    const deps: LifecycleDeps = makeDeps(manager, config)
+    const deps: PluginDeps = makeDeps(manager, config)
     const { ctx, state } = mockHost()
     const registration = await wireCommands(ctx, deps)
 
@@ -173,7 +251,7 @@ describe("wireCommands", () => {
     routerServer()
     const config = configFor()
     const manager = await managerFor(config)
-    const deps: LifecycleDeps = makeDeps(manager, config)
+    const deps: PluginDeps = makeDeps(manager, config)
     let rpcDisposed = false
     const ctx = {
       rpc: {

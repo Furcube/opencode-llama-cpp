@@ -1,5 +1,5 @@
 /**
- * verify-server — run the real plugin paths (parseConfig, DiscoveryManager,
+ * verify-server — run the real plugin paths (parsePluginOptions, DiscoveryManager,
  * behavior resolvers, ensureLoaded, `llama_models` tool) against a real
  * llama.cpp-family server, reporting ok/error/skip per function plus the
  * endpoints each hit. Not covered: commands, diagnostics, TUI/RPC, GUI.
@@ -8,13 +8,13 @@
  * (or `LLAMA_SERVER_URL=` / `OPENCODE_LLAMA_SERVERS=`; positional wins).
  * Exits non-zero if any function errored.
  */
-import { parseConfig } from "../src/config.ts"
+import { parsePluginOptions } from "../src/config.ts"
 import { DiscoveryManager, behaviorOptions, mergedOverrides } from "../src/discovery.ts"
-import { ensureLoaded, type LifecycleDeps } from "../src/lifecycle.ts"
+import { ensureLoaded, LoadCoordinator, type PluginDeps } from "../src/lifecycle.ts"
 import { wireTool } from "../src/tool.ts"
 import { LlamaApiClient, errorMessage } from "../src/api/client.ts"
-import { behaviorFor, isPeerModel } from "../src/servers/behavior.ts"
-import type { PluginOptionsInput } from "../src/types.ts"
+import { behaviorFor } from "../src/servers/behavior.ts"
+import { isPeerModel } from "../src/servers/load.ts"
 
 // Endpoint ledger: wrap global fetch to record every request (method + path) for per-function attribution and coverage.
 
@@ -56,8 +56,6 @@ function formatCalls(slice: CallRecord[]): string[] {
   return out
 }
 
-// Reporter: one entry per plugin function.
-
 type Status = "ok" | "error" | "skip"
 
 interface Check {
@@ -86,8 +84,10 @@ function section(title: string): void {
   console.log(`\n── ${title} ${"─".repeat(Math.max(0, 60 - title.length))}`)
 }
 
-// Resolve the required server URL.
-// OPENCODE_LLAMA_SERVERS is `;`-separated (as parseConfig reads it); take the first non-empty segment.
+// Resolve the required server URL. OPENCODE_LLAMA_SERVERS is `;`-separated;
+// take the first non-empty segment. This script reverses the plugin's env
+// priority: LLAMA_SERVER_URL wins here, because the script's URL is a
+// single-target override, not a server list.
 const url =
   (process.argv[2]?.trim() ? process.argv[2] : undefined) ??
   (process.env.LLAMA_SERVER_URL?.trim() || undefined) ??
@@ -105,8 +105,8 @@ const serverUrl = url.trim()
 
 console.log(`verify-server: ${serverUrl}`)
 
-// Empty env: env vars would outrank options.servers in parseConfig.
-const { config, errors, warnings } = parseConfig({ servers: [{ url: serverUrl }] } satisfies PluginOptionsInput, {})
+// Empty env: env vars would outrank options.servers in parsePluginOptions.
+const { config, errors, warnings } = parsePluginOptions({ servers: [{ url: serverUrl }] }, {})
 for (const warning of warnings) console.warn(`warn: ${warning}`)
 if (errors.length > 0) {
   console.error(`config errors: ${errors.join("; ")}`)
@@ -114,7 +114,7 @@ if (errors.length > 0) {
 }
 console.log(`config: ok (${config.servers.length} server)`)
 
-// Phase 1 — discovery: probeServer, detectMode, buildModels.
+// Phase 1 — discovery via `DiscoveryManager.discoverAll` (probeServer, detectMode, buildModels).
 
 section("discovery")
 
@@ -176,19 +176,28 @@ for (const def of state.models) {
   await run(`    ${modelID} · capabilities`, async () => {
     const value = await behavior.capabilities(modelID)
     const detail = `[${value.join("+")}]`
-    return value.length > 0 && value.includes("text") && value.every((m) => MODALITIES.has(m))
+    // Every path includes "text" (architecture lists preserve server order,
+    // so it need not be first) and dedupes (`capabilities.ts`).
+    return value.length > 0 &&
+      value.includes("text") &&
+      new Set(value).size === value.length &&
+      value.every((m) => MODALITIES.has(m))
       ? { status: "ok", detail }
       : { status: "error", detail: `unexpected capabilities: ${detail}` }
   })
   await run(`    ${modelID} · contextSize`, async () => {
     const value = await behavior.contextSize(modelID)
+    // Positive integer via detection/override/fallback; no independent `--ctx-size` probe, so no arg-matching assertion.
     return Number.isInteger(value) && value > 0
       ? { status: "ok", detail: String(value) }
       : { status: "error", detail: `unexpected contextSize: ${value}` }
   })
   await run(`    ${modelID} · reasoningLevels`, async () => {
     const value = await behavior.reasoningLevels(modelID)
-    return Array.isArray(value) && value.every((level) => typeof level === "string")
+    // Levels are sanitized to non-empty, deduped strings (reasoningLevelsFrom) or [] when not reasoning.
+    return Array.isArray(value) &&
+      value.every((level) => typeof level === "string" && level.length > 0) &&
+      new Set(value).size === value.length
       ? { status: "ok", detail: JSON.stringify(value) }
       : { status: "error", detail: `unexpected reasoningLevels: ${JSON.stringify(value)}` }
   })
@@ -206,7 +215,8 @@ for (const def of state.models) {
   })
   await run(`    ${modelID} · slots`, async () => {
     const value = await behavior.slots(modelID)
-    return typeof value === "number" || value === undefined
+    // `undefined` = unreported (not zero); a reported value comes only from `coerceServerPositiveInt` / `parseArgNumber`, so it must be a positive integer.
+    return value === undefined || (Number.isInteger(value) && value > 0)
       ? { status: "ok", detail: String(value) }
       : { status: "error", detail: `unexpected slots: ${String(value)}` }
   })
@@ -227,13 +237,12 @@ if (!first) {
   console.log("  (no models — lifecycle phase skipped)")
 } else {
   const modelID = first.id
-  const deps: LifecycleDeps = {
+  const deps: PluginDeps = {
     manager,
     autoloadOnSelect: config.autoloadOnSelect,
     autoloadOnMessage: config.autoloadOnMessage,
     log: (message) => console.warn(`lifecycle: ${message}`),
-    inflight: new Map(),
-    loadFailures: new Map(),
+    coordinator: new LoadCoordinator(manager),
   }
   const behavior = manager.behaviorFor(providerID)
   if (!behavior) {
@@ -252,7 +261,7 @@ if (!first) {
     await run("behavior.unload", async () => {
       if (!behavior.supportsUnload) return { status: "skip", detail: `mode ${behavior.mode} does not support unload` }
       await behavior.unload(modelID)
-      // unload() silently no-ops for untouched models: verify end state instead of claiming success.
+      // unload() returns already-unloaded for untouched models without a POST, so verify the end state instead of claiming success.
       const after = await behavior.status(modelID)
       // `sleeping` is a terminal unload state (no longer resident).
       return after === "unloaded" || after === "sleeping"
@@ -288,11 +297,7 @@ const hostShim = {
 // wireTool only touches ctx.tool; cast the shim to the host context type.
 await wireTool(hostShim as never, {
   manager,
-  autoloadOnSelect: config.autoloadOnSelect,
-  autoloadOnMessage: config.autoloadOnMessage,
-  log: (message) => console.warn(`tool: ${message}`),
-  inflight: new Map(),
-  loadFailures: new Map(),
+  coordinator: new LoadCoordinator(manager),
 })
 
 if (!capturedTool) {
@@ -318,16 +323,13 @@ if (!capturedTool) {
     await run("tool unload", async () => {
       const result = await capturedTool?.execute({ action: "unload", model: ref }, { signal })
       const detail = (result?.content ?? "").replace(/\s+/g, " ").slice(0, 200)
-      return detail.includes("was unloaded from") ||
-        detail.includes("was already") ||
-        (detail.includes("is sleeping") && detail.includes("after unload"))
-        ? { status: "ok", detail }
-        : { status: "error", detail: detail || "no result" }
+      if (detail.includes("was unloaded from") || detail.includes("was already")) return { status: "ok", detail }
+      // Modes without an unload lifecycle report that plainly; not a failure.
+      if (detail.includes("does not support unloading")) return { status: "skip", detail }
+      return { status: "error", detail: detail || "no result" }
     })
   }
 }
-
-// Report.
 
 function report(): void {
   section("results")

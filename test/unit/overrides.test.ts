@@ -43,17 +43,12 @@ describe("findOverrideForModel", () => {
   })
 
   it("never prefix-matches the '*' key", () => {
-    // Even a model id starting with '*' gets the wildcard as fallback only,
-    // never as a prefix match competing with real keys.
     expect(findOverrideForModel({ "*": { tools: false }, x: { tools: true } }, "*x")?.tools).toBe(false)
   })
 
   it("layers matching keys field by field (wildcard base under specific matches)", () => {
-    // Review issue 4: a global prefix key must not silently shadow the
-    // server-wide "*" default — fields compose, more specific wins per field.
     const layered = { "*": { contextSize: 4096, tools: false }, beta: { maxTokens: 100 } }
     expect(findOverrideForModel(layered, "beta3")).toEqual({ contextSize: 4096, tools: false, maxTokens: 100 })
-    // Non-matching models still get the wildcard alone.
     expect(findOverrideForModel(layered, "llama7")).toEqual({ contextSize: 4096, tools: false })
   })
 

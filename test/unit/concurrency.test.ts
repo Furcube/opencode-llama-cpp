@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 import { mapWithConcurrency } from "../../src/utils/concurrency"
 
 describe("mapWithConcurrency", () => {
-  it("runs items concurrently up to the bound and keeps input order (M1)", async () => {
+  it("runs items concurrently up to the bound and keeps input order", async () => {
     let inFlight = 0
     let maxInFlight = 0
     const items = Array.from({ length: 12 }, (_, i) => i)
@@ -13,11 +13,8 @@ describe("mapWithConcurrency", () => {
       inFlight -= 1
       return n * 2
     })
-    // Order preserved.
     expect(result).toEqual(items.map((n) => n * 2))
-    // Genuinely concurrent (not sequential) …
     expect(maxInFlight).toBeGreaterThan(1)
-    // … and within the bound.
     expect(maxInFlight).toBeLessThanOrEqual(4)
   })
 

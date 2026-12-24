@@ -1,13 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { LlamaApiClient } from "../../src/api/client"
-import {
-  behaviorFor,
-  CancelledError,
-  isEmbeddingModel,
-  listModalitiesSourced,
-  type BehaviorOptions,
-  type ModelStatus,
-} from "../../src/servers/behavior"
+import { behaviorFor, type BehaviorOptions } from "../../src/servers/behavior"
+import { listModalitiesSourced } from "../../src/servers/capabilities"
+import { isEmbeddingModel } from "../../src/servers/flags"
+import type { ModelStatus } from "../../src/servers/shared"
+import { CancelledError } from "../../src/servers/status"
 import type { ServerMode } from "../../src/servers/detect"
 import { THINKING_LEVELS } from "../../src/constants"
 import {
@@ -94,22 +91,57 @@ function serverRouter(handlers: ServerHandlers) {
   }
 }
 
-function setup(mode: ServerMode, handlers: ServerHandlers, options: Partial<BehaviorOptions> = {}) {
-  const { fetch, calls } = routeFetch(serverRouter(handlers))
-  vi.stubGlobal("fetch", fetch)
-  const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
+/** A fetch reply that hangs until the request signal aborts (rejecting with the signal's reason). */
+function hangingFetch(init?: RequestInit): Promise<Response> {
+  return new Promise<Response>((_resolve, reject) => {
+    init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")))
+  })
+}
+
+/** Virtual clock shared by `setup`'s `sleep`/`now` and a router factory. */
+interface Clock {
+  now: () => number
+  advance: (ms: number) => void
+}
+
+/**
+ * Build a behavior against a stubbed fetch. Pass `ServerHandlers` for the
+ * declarative `serverRouter`, or a router factory for deadline/clock tests
+ * whose router must advance virtual time itself: the router is built from
+ * the shared `clock`, and `sleep` advances that same clock by the slept
+ * amount. Defaults: context 128_000, interval 100, timeout 1000, client
+ * timeout 1000; pass `clientTimeoutMs` or `Partial<BehaviorOptions>` to
+ * override. Tests needing a hanging/custom `fetch` (real-time abort or
+ * timeout floors) cannot use this and hand-roll their own stub.
+ */
+function setup(
+  mode: ServerMode,
+  source:
+    | ServerHandlers
+    | ((clock: Clock) => (url: string, method: string, init: RequestInit) => MockReply | undefined),
+  options: Partial<BehaviorOptions> & { clientTimeoutMs?: number } = {},
+) {
   let time = 0
+  const clock: Clock = {
+    now: () => time,
+    advance: (ms) => {
+      time += ms
+    },
+  }
+  const router = typeof source === "function" ? source(clock) : serverRouter(source)
+  const { fetch, calls } = routeFetch(router)
+  vi.stubGlobal("fetch", fetch)
+  const { clientTimeoutMs = 1000, ...behaviorOptions } = options
+  const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: clientTimeoutMs })
   const behavior = behaviorFor(mode, client, {
     defaultContextSize: 128_000,
     loadPollIntervalMs: 100,
     loadPollTimeoutMs: 1000,
-    sleep: async (ms) => {
-      time += ms
-    },
-    now: () => time,
-    ...options,
+    sleep: async (ms) => clock.advance(ms),
+    now: clock.now,
+    ...behaviorOptions,
   })
-  return { behavior, calls, client }
+  return { behavior, calls, client, clock }
 }
 
 // ---------------------------------------------------------------------------
@@ -217,7 +249,7 @@ describe("status — llama.cpp family (single/legacy/router)", () => {
   })
 
   it("parses string error codes from props bodies", async () => {
-    // Coverage gap: errorCode's string branch — some builds report
+    // Inline string-code parsing in `statusFromProps` — some builds report
     // error.code as a string rather than a number.
     const loading = setup("single", { modelProps: () => ({ body: { error: { code: "503", message: "loading" } } }) })
     expect(await loading.behavior.status("test-model-7b")).toBe("loading")
@@ -294,7 +326,7 @@ describe("status — llama-swap", () => {
     expect(calls.filter((c) => c.url.endsWith("/v1/models"))).toHaveLength(1)
   })
 
-  it("reports unknown when both swap status endpoints fail (D4)", async () => {
+  it("reports unknown when both swap status endpoints fail", async () => {
     // A false "unloaded" here would short-circuit unload polls to a bogus
     // success while the server may still hold the model.
     const { behavior } = setup("llama-swap", {
@@ -418,7 +450,7 @@ describe("capabilities", () => {
     expect(await behavior.capabilities("test-model-7b")).toEqual(["text", "image", "video"])
   })
 
-  it("falls back to the models list when props answer WITHOUT modalities (M1)", async () => {
+  it("falls back to the models list when props answer WITHOUT modalities", async () => {
     // A 200 response with partial props (no `modalities`) must not pin the
     // model to text-only: the models list still gets its chance.
     const models = {
@@ -465,7 +497,7 @@ describe("capabilities", () => {
     expect(await behavior.capabilities("arr-model")).toEqual(["text", "image"])
   })
 
-  it("treats explicit all-false capability flags as text-only detection (issue 5)", async () => {
+  it("treats explicit all-false capability flags as text-only detection", async () => {
     // Symmetric with the /props path: an explicit all-false flags object is
     // authoritative — the vision override must NOT add image support the
     // server explicitly denied.
@@ -486,7 +518,6 @@ describe("capabilities", () => {
   })
 
   it("keeps detection over the vision override", async () => {
-    // props report vision; the override must NOT strip it.
     const stripped = setup(
       "single",
       { modelProps: () => ({ ...SINGLE_PROPS, modalities: { vision: true } }) },
@@ -537,6 +568,25 @@ describe("listModalitiesSourced", () => {
       "text",
       "image",
     ])
+  })
+
+  it("preserves architecture order when text is present but not first", () => {
+    expect(listModalitiesSourced({ id: "x", architecture: { input_modalities: ["image", "text"] } })?.value).toEqual([
+      "image",
+      "text",
+    ])
+  })
+
+  it("consults architecture.input_modalities before the multimodal fallback", () => {
+    expect(
+      listModalitiesSourced({
+        id: "x",
+        capabilities: ["multimodal"],
+        architecture: { input_modalities: ["text", "video"] },
+      })?.value,
+    ).toEqual(["text", "video"])
+    // No architecture report: the image-only fallback still applies.
+    expect(listModalitiesSourced({ id: "x", capabilities: ["multimodal"] })?.value).toEqual(["text", "image"])
   })
 
   it("prepends text when architecture.input_modalities omits it", () => {
@@ -662,7 +712,7 @@ describe("contextSize", () => {
     expect(await behavior.contextSize("unloaded-no-args")).toBe(4096) // context_length fallback
   })
 
-  it("router: parses the --ctx-size= equals form (L2)", async () => {
+  it("router: parses the --ctx-size= equals form", async () => {
     const models = {
       object: "list",
       data: [{ id: "eq-model", status: { value: "unloaded", args: ["--model", "/m.gguf", "--ctx-size=4096"] } }],
@@ -671,7 +721,30 @@ describe("contextSize", () => {
     expect(await behavior.contextSize("eq-model")).toBe(4096)
   })
 
-  it("router: rejects non-positive --ctx-size values (issue 1)", async () => {
+  it("router: scans past a boolean-valued first occurrence of a numeric flag", async () => {
+    // The first `--parallel` is followed by another flag (boolean form), so
+    // the later `--parallel 4` must win; `--ctx-size` resolves normally.
+    const models = {
+      object: "list",
+      data: [
+        {
+          id: "dup-model",
+          status: { value: "unloaded", args: ["--parallel", "--ctx-size", "4096", "--parallel", "4"] },
+        },
+        {
+          id: "eq-fallback-model",
+          status: { value: "unloaded", args: ["--parallel", "--parallel=3"] },
+        },
+      ],
+    }
+    const { behavior } = setup("router", { models, modelProps: () => ({ status: 404, body: PROPS_NOT_SERVED }) })
+    expect(await behavior.contextSize("dup-model")).toBe(4096)
+    expect(await behavior.slots("dup-model")).toBe(4)
+    // No space-form occurrence yields a number, so the `=`-form scan applies.
+    expect(await behavior.slots("eq-fallback-model")).toBe(3)
+  })
+
+  it("router: rejects non-positive --ctx-size values", async () => {
     // --ctx-size -1 / 0 must not propagate as limit.context <= 0: every
     // other context source guards > 0, and the fallback chain takes over.
     const models = {
@@ -687,7 +760,7 @@ describe("contextSize", () => {
   })
 
   it("router: degrades to the fallback when the models-list fetch fails", async () => {
-    // Coverage gap: routerContext's models=[] catch — a failing /v1/models
+    // routerContext's models=[] catch — a failing /v1/models
     // must not break context detection (status still answers via /props).
     const { behavior } = setup("router", {
       models: networkError(),
@@ -696,7 +769,7 @@ describe("contextSize", () => {
     expect(await behavior.contextSize("router-model-8b")).toBe(128_000)
   })
 
-  it("coerces malformed server-reported numbers (M2)", async () => {
+  it("coerces malformed server-reported numbers", async () => {
     // Legal JSON can carry strings/floats/non-positives in numeric fields;
     // none may reach limit.context as a non-integer (host schema is Int).
     const models = {
@@ -942,7 +1015,7 @@ describe("supportsReasoning", () => {
     expect(await noReason.behavior.supportsReasoning("plain")).toBe(false)
   })
 
-  it("treats non-boolean capability flags as not reported", async () => {
+  it("treats non-boolean capability flags as not reported for reasoning and tools", async () => {
     // `1`/`"false"` in the flag object must not flip reasoning/tools.
     const { behavior } = setup("generic", {
       models: { object: "list", data: [{ id: "plain", capabilities: { reasoning: 1, tools: "false" } }] },
@@ -1003,13 +1076,12 @@ describe("toolsSupported", () => {
   })
 
   it("degrades to undefined when both sources fail", async () => {
-    // Coverage gap: detectTools' outer catch — a failing models list (and no
-    // props source) yields undefined (unknown tool support), not a throw.
+    // A failing models list (and no props source) yields undefined, not a throw.
     const { behavior } = setup("generic", { models: networkError() })
     expect(await behavior.toolsSupported("foreign-model")).toBeUndefined()
   })
 
-  it("reads the older supports_tools flag when supports_tool_calls is absent (M1)", async () => {
+  it("reads the older supports_tools flag when supports_tool_calls is absent", async () => {
     const { behavior } = setup("single", {
       modelProps: () => ({
         ...SINGLE_PROPS,
@@ -1031,9 +1103,7 @@ describe("toolsSupported", () => {
   })
 
   it("reads tools from a capabilities string array (ik_llama.cpp)", async () => {
-    // IK_LEGACY_MODELS reports capabilities: ["multimodal", "tools"]; the
-    // array form must map "tools" to tool support (as it maps "multimodal"
-    // for modalities), not fall through to undefined.
+    // The array form must map "tools" to tool support, not fall through to undefined.
     const { behavior } = setup("legacy", { models: IK_LEGACY_MODELS })
     expect(await behavior.toolsSupported("ik-model-7b")).toBe(true)
 
@@ -1055,8 +1125,7 @@ describe("toolsSupported", () => {
   })
 
   it("degrades on capabilities: null instead of throwing", async () => {
-    // A legal JSON payload may carry `"capabilities": null`; the flag
-    // readers must treat it as "not reported", not crash.
+    // `"capabilities": null` must be treated as "not reported", not crash.
     expect(isEmbeddingModel({ id: "null-caps", capabilities: null as never })).toBe(false)
     const { behavior } = setup("generic", {
       models: { object: "list", data: [{ id: "null-caps", capabilities: null }] },
@@ -1094,7 +1163,6 @@ describe("toolsSupported", () => {
   })
 
   it("applies the reasoning override only when detection reported nothing", async () => {
-    // Detection (caps.reasoning = true) wins over the override.
     const detected = setup(
       "generic",
       { models: LLAMA_MODELS },
@@ -1102,13 +1170,11 @@ describe("toolsSupported", () => {
     )
     expect(await detected.behavior.supportsReasoning("test-model-7b")).toBe(true)
 
-    // No detection -> override applies, and levels become empty.
     const models = { object: "list", data: [{ id: "silent-model", object: "model" }] }
     const overridden = setup("generic", { models }, { overrides: { "silent-model": { reasoning: false } } })
     expect(await overridden.behavior.supportsReasoning("silent-model")).toBe(false)
     expect(await overridden.behavior.reasoningLevels("silent-model")).toEqual([])
 
-    // No detection, no override -> the mode default: family true, generic false.
     const bareFamily = setup("router", { models }, {})
     expect(await bareFamily.behavior.supportsReasoning("silent-model")).toBe(true)
     const bareGeneric = setup("generic", { models }, {})
@@ -1140,14 +1206,14 @@ describe("lifecycle — llama.cpp family", () => {
 
   it("single: skips the POST when the model is already loaded", async () => {
     const { behavior, calls } = setup("single", { modelProps: () => PROPS_LOADED })
-    await behavior.load("test-model-7b")
+    await expect(behavior.load("test-model-7b")).resolves.toEqual({ outcome: "already-loaded" })
     expect(calls.some((c) => c.method === "POST")).toBe(false)
   })
 
   it("single: unload is a no-op (server-process lifecycle)", async () => {
     const { behavior, calls } = setup("single", { modelProps: () => PROPS_LOADED })
     expect(behavior.supportsUnload).toBe(false)
-    await behavior.unload("test-model-7b")
+    await expect(behavior.unload("test-model-7b")).resolves.toEqual({ outcome: "skipped", reason: "unsupported" })
     expect(calls.some((c) => c.method === "POST")).toBe(false)
   })
 
@@ -1184,7 +1250,7 @@ describe("lifecycle — llama.cpp family", () => {
       },
     })
     // Without sleeping-as-terminal this polls until the 1000 ms timeout.
-    await expect(behavior.unload("router-model-8b")).resolves.toBeUndefined()
+    await expect(behavior.unload("router-model-8b")).resolves.toEqual({ outcome: "unloaded" })
     expect(sleeping).toBe(true)
   })
 
@@ -1193,7 +1259,7 @@ describe("lifecycle — llama.cpp family", () => {
       props: ROUTER_PROPS,
       modelProps: () => ({ status: 404, body: PROPS_NOT_SERVED }),
     })
-    await behavior.unload("router-model-8b")
+    await expect(behavior.unload("router-model-8b")).resolves.toEqual({ outcome: "already-unloaded" })
     expect(calls.some((c) => c.method === "POST")).toBe(false)
   })
 
@@ -1210,7 +1276,7 @@ describe("lifecycle — llama.cpp family", () => {
       },
       post: { "/models/unload": { body: {} } },
     })
-    await expect(behavior.unload("router-model-8b")).resolves.toBeUndefined()
+    await expect(behavior.unload("router-model-8b")).resolves.toEqual({ outcome: "unloaded" })
     expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/models/unload"))).toBe(true)
     expect(propsCalls).toBeGreaterThanOrEqual(2)
   })
@@ -1228,7 +1294,7 @@ describe("lifecycle — llama.cpp family", () => {
       },
       post: { "/models/unload": { status: 409, body: { error: { message: "already unloading" } } } },
     })
-    await expect(behavior.unload("router-model-8b")).resolves.toBeUndefined()
+    await expect(behavior.unload("router-model-8b")).resolves.toEqual({ outcome: "unloaded" })
     expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/models/unload"))).toBe(true)
     expect(propsCalls).toBe(2)
   })
@@ -1257,7 +1323,7 @@ describe("lifecycle — llama.cpp family", () => {
       },
       post: { "/models/unload": { status: 500, body: { error: { message: "boom" } } } },
     })
-    await expect(behavior.unload("router-model-8b")).resolves.toBeUndefined()
+    await expect(behavior.unload("router-model-8b")).resolves.toEqual({ outcome: "unloaded" })
     expect(propsCalls).toBeGreaterThanOrEqual(3)
   })
 
@@ -1282,35 +1348,27 @@ describe("lifecycle — llama.cpp family", () => {
     // virtual clock). With a shared deadline the status poll must end with
     // that budget (plus at most one poll overshoot) — a fresh full window
     // after the POST would land at ~1150 ms (~2x).
-    let time = 0
     let postDone = false
-    const { fetch } = routeFetch((url, method) => {
-      if (method === "POST" && url.endsWith("/models/load")) {
-        postDone = true
-        time += 550
-        return { body: {} }
-      }
-      if (url.includes("/props?model="))
-        return postDone ? { body: PROPS_LOADING } : { status: 404, body: PROPS_NOT_SERVED }
-      return undefined
-    })
-    vi.stubGlobal("fetch", fetch)
-    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
-    const behavior = behaviorFor("single", client, {
-      defaultContextSize: 128_000,
-      loadPollIntervalMs: 100,
-      loadPollTimeoutMs: 600,
-      sleep: async (ms) => {
-        time += ms
+    const { behavior, clock } = setup(
+      "single",
+      (virtualClock) => (url, method) => {
+        if (method === "POST" && url.endsWith("/models/load")) {
+          postDone = true
+          virtualClock.advance(550)
+          return { body: {} }
+        }
+        if (url.includes("/props?model="))
+          return postDone ? { body: PROPS_LOADING } : { status: 404, body: PROPS_NOT_SERVED }
+        return undefined
       },
-      now: () => time,
-    })
+      { loadPollTimeoutMs: 600 },
+    )
     let thrownAt = -1
     let message = ""
     try {
       await behavior.load("test-model-7b")
     } catch (err) {
-      thrownAt = time
+      thrownAt = clock.now()
       message = err instanceof Error ? err.message : String(err)
     }
     expect(message).toContain("timed out")
@@ -1341,9 +1399,7 @@ describe("lifecycle — llama.cpp family", () => {
             }),
           )
         }
-        return new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")))
-        })
+        return hangingFetch(init)
       }
       return Promise.resolve(new Response("not found", { status: 404 }))
     })
@@ -1372,37 +1428,29 @@ describe("lifecycle — llama.cpp family", () => {
     // virtual clock). With the deadline set before the pre-check, the poll
     // must end with that budget — a fresh window after the pre-check would
     // land at ~1150 ms (~2x).
-    let time = 0
     let preChecked = false
-    const { fetch } = routeFetch((url, method) => {
-      if (method === "POST" && url.endsWith("/models/unload")) return { body: {} }
-      if (url.includes("/props?model=")) {
-        if (!preChecked) {
-          preChecked = true
-          time += 550
-          return { body: PROPS_LOADED }
+    const { behavior, clock } = setup(
+      "router",
+      (virtualClock) => (url, method) => {
+        if (method === "POST" && url.endsWith("/models/unload")) return { body: {} }
+        if (url.includes("/props?model=")) {
+          if (!preChecked) {
+            preChecked = true
+            virtualClock.advance(550)
+            return { body: PROPS_LOADED }
+          }
+          return { body: PROPS_LOADING } // never unloads
         }
-        return { body: PROPS_LOADING } // never unloads
-      }
-      return undefined
-    })
-    vi.stubGlobal("fetch", fetch)
-    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
-    const behavior = behaviorFor("router", client, {
-      defaultContextSize: 128_000,
-      loadPollIntervalMs: 100,
-      loadPollTimeoutMs: 600,
-      sleep: async (ms) => {
-        time += ms
+        return undefined
       },
-      now: () => time,
-    })
+      { loadPollTimeoutMs: 600 },
+    )
     let thrownAt = -1
     let message = ""
     try {
       await behavior.unload("router-model-8b")
     } catch (err) {
-      thrownAt = time
+      thrownAt = clock.now()
       message = err instanceof Error ? err.message : String(err)
     }
     expect(message).toContain("timed out")
@@ -1421,7 +1469,7 @@ describe("lifecycle — llama.cpp family", () => {
       },
       post: { "/models/load": { body: {} } },
     })
-    await expect(behavior.load("test-model-7b")).resolves.toBeUndefined()
+    await expect(behavior.load("test-model-7b")).resolves.toEqual({ outcome: "loaded" })
     expect(polls).toBeGreaterThan(10)
   })
 
@@ -1446,7 +1494,7 @@ describe("lifecycle — llama.cpp family", () => {
       },
       post: { "/models/load": { status: 409, body: { error: { message: "already loading" } } } },
     })
-    await expect(behavior.load("test-model-7b")).resolves.toBeUndefined()
+    await expect(behavior.load("test-model-7b")).resolves.toEqual({ outcome: "loaded" })
     expect(propsCalls).toBeGreaterThanOrEqual(3)
   })
 
@@ -1464,7 +1512,7 @@ describe("lifecycle — llama.cpp family", () => {
       },
       post: { "/models/load": { status: 500, body: { error: { message: "boom" } } } },
     })
-    await expect(behavior.load("test-model-7b")).resolves.toBeUndefined()
+    await expect(behavior.load("test-model-7b")).resolves.toEqual({ outcome: "loaded" })
     expect(propsCalls).toBeGreaterThanOrEqual(3)
   })
 
@@ -1473,9 +1521,7 @@ describe("lifecycle — llama.cpp family", () => {
       const url = String(input)
       if (init?.method === "POST" && url.endsWith("/models/load")) {
         // Hang until the request's combined signal aborts.
-        return new Promise<Response>((_resolve, reject) => {
-          init.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")))
-        })
+        return hangingFetch(init)
       }
       if (url.includes("/props?model=")) {
         return Promise.resolve(
@@ -1507,9 +1553,7 @@ describe("lifecycle — llama.cpp family", () => {
     // cancelled instead of waiting out the client timeout as "unknown".
     vi.stubGlobal("fetch", (input: unknown, init?: RequestInit) => {
       if (String(input).includes("/props?model=")) {
-        return new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")))
-        })
+        return hangingFetch(init)
       }
       return Promise.resolve(new Response("not found", { status: 404 }))
     })
@@ -1535,9 +1579,7 @@ describe("lifecycle — llama.cpp family", () => {
     // the probe would wait the full 5 s client timeout instead.
     vi.stubGlobal("fetch", (input: unknown, init?: RequestInit) => {
       if (String(input).includes("/props?model=")) {
-        return new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")))
-        })
+        return hangingFetch(init)
       }
       if (init?.method === "POST") return Promise.resolve(new Response("{}", { status: 200 }))
       return Promise.resolve(new Response("not found", { status: 404 }))
@@ -1566,9 +1608,7 @@ describe("lifecycle — llama.cpp family", () => {
             new Response(JSON.stringify(PROPS_LOADED), { headers: { "content-type": "application/json" } }),
           )
         }
-        return new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")))
-        })
+        return hangingFetch(init)
       }
       if (init?.method === "POST") return Promise.resolve(new Response("{}", { status: 200 }))
       return Promise.resolve(new Response("not found", { status: 404 }))
@@ -1594,33 +1634,28 @@ describe("lifecycle — llama.cpp family", () => {
     // fails fast on "failed" — see "throws when loading fails" above.)
     let postDone = false
     let transientSeen = false
-    const { fetch } = routeFetch((url, method) => {
-      if (method === "POST" && url.endsWith("/models/unload")) {
-        postDone = true
-        return { body: {} }
-      }
-      if (url.endsWith("/health")) return { body: { status: "ok" } }
-      if (url.endsWith("/props")) return { body: ROUTER_PROPS }
-      if (url.endsWith("/v1/models")) return { body: ROUTER_MODELS }
-      if (url.includes("/props?model=")) {
-        if (!postDone) return { body: PROPS_LOADED }
-        if (!transientSeen) {
-          transientSeen = true
-          return { status: 500, text: "proxy error: Could not establish connection" }
+    const { behavior } = setup(
+      "router",
+      () => (url, method) => {
+        if (method === "POST" && url.endsWith("/models/unload")) {
+          postDone = true
+          return { body: {} }
         }
-        return { status: 404, body: PROPS_NOT_SERVED }
-      }
-      return undefined
-    })
-    vi.stubGlobal("fetch", fetch)
-    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
-    const behavior = behaviorFor("router", client, {
-      defaultContextSize: 128_000,
-      loadPollIntervalMs: 10,
-      loadPollTimeoutMs: 1000,
-      sleep: async () => {},
-      now: () => 0,
-    })
+        if (url.endsWith("/health")) return { body: { status: "ok" } }
+        if (url.endsWith("/props")) return { body: ROUTER_PROPS }
+        if (url.endsWith("/v1/models")) return { body: ROUTER_MODELS }
+        if (url.includes("/props?model=")) {
+          if (!postDone) return { body: PROPS_LOADED }
+          if (!transientSeen) {
+            transientSeen = true
+            return { status: 500, text: "proxy error: Could not establish connection" }
+          }
+          return { status: 404, body: PROPS_NOT_SERVED }
+        }
+        return undefined
+      },
+      { loadPollIntervalMs: 10 },
+    )
     await behavior.unload("router-model-8b")
     // The transient 500 was actually hit and ridden through.
     expect(transientSeen).toBe(true)
@@ -1630,63 +1665,50 @@ describe("lifecycle — llama.cpp family", () => {
 describe("lifecycle — llama-swap", () => {
   it("load GETs /upstream/{id} bounded by the load timeout, then polls", async () => {
     let ready = false
-    const { fetch, calls } = routeFetch((url, method) => {
-      if (url.includes("/upstream/")) {
-        ready = true
-        return { body: {} }
-      }
-      if (method === "GET" && url.endsWith("/running")) {
-        return { body: { running: ready ? [{ model: "swap-local-8b", state: "ready" }] : [] } }
-      }
-      if (url.endsWith("/v1/models")) return { body: SWAP_MODELS }
-      return undefined
-    })
-    vi.stubGlobal("fetch", fetch)
-    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
-    const behavior = behaviorFor("llama-swap", client, {
-      defaultContextSize: 128_000,
-      loadPollIntervalMs: 10,
-      loadPollTimeoutMs: 1000,
-      sleep: async () => {},
-      now: () => 0,
-    })
+    const { behavior, calls } = setup(
+      "llama-swap",
+      () => (url, method) => {
+        if (url.includes("/upstream/")) {
+          ready = true
+          return { body: {} }
+        }
+        if (method === "GET" && url.endsWith("/running")) {
+          return { body: { running: ready ? [{ model: "swap-local-8b", state: "ready" }] : [] } }
+        }
+        if (url.endsWith("/v1/models")) return { body: SWAP_MODELS }
+        return undefined
+      },
+      { loadPollIntervalMs: 10 },
+    )
     await behavior.load("swap-local-8b")
     expect(ready).toBe(true)
     expect(calls.some((c) => c.url.includes("/upstream/swap-local-8b"))).toBe(true)
   })
 
-  it("bounds the worst-case load wait to ONE load budget (M9)", async () => {
+  it("bounds the worst-case load wait to ONE load budget", async () => {
     // The blocking upstream GET consumes most of the load budget (550 of
     // 600 ms here, simulated on the virtual clock). With a shared deadline
     // the status poll must end with that budget (plus at most one poll
     // overshoot) — a fresh full window would land at ~1150 ms (~2x).
-    let time = 0
-    const { fetch } = routeFetch((url) => {
-      if (url.includes("/upstream/")) {
-        time += 550 // the blocking wait "consumes" most of the budget
-        return { body: {} }
-      }
-      if (url.endsWith("/running")) return { body: { running: [{ model: "swap-local-8b", state: "starting" }] } }
-      if (url.endsWith("/v1/models")) return { body: SWAP_MODELS }
-      return undefined
-    })
-    vi.stubGlobal("fetch", fetch)
-    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
-    const behavior = behaviorFor("llama-swap", client, {
-      defaultContextSize: 128_000,
-      loadPollIntervalMs: 100,
-      loadPollTimeoutMs: 600,
-      sleep: async (ms) => {
-        time += ms
+    const { behavior, clock } = setup(
+      "llama-swap",
+      (virtualClock) => (url) => {
+        if (url.includes("/upstream/")) {
+          virtualClock.advance(550) // the blocking wait "consumes" most of the budget
+          return { body: {} }
+        }
+        if (url.endsWith("/running")) return { body: { running: [{ model: "swap-local-8b", state: "starting" }] } }
+        if (url.endsWith("/v1/models")) return { body: SWAP_MODELS }
+        return undefined
       },
-      now: () => time,
-    })
+      { loadPollTimeoutMs: 600 },
+    )
     let thrownAt = -1
     let message = ""
     try {
       await behavior.load("swap-local-8b")
     } catch (err) {
-      thrownAt = time
+      thrownAt = clock.now()
       message = err instanceof Error ? err.message : String(err)
     }
     expect(message).toContain("timed out")
@@ -1699,37 +1721,29 @@ describe("lifecycle — llama-swap", () => {
     // on the virtual clock, on the first /v1/models fetch). With the
     // deadline set before the pre-checks, the poll must end with that
     // budget — a fresh window after them would land at ~1150 ms (~2x).
-    let time = 0
     let modelsServed = false
-    const { fetch } = routeFetch((url, method) => {
-      if (method === "POST" && url.includes("/api/models/unload/")) return { body: {} }
-      if (url.endsWith("/v1/models")) {
-        if (!modelsServed) {
-          modelsServed = true
-          time += 550
+    const { behavior, clock } = setup(
+      "llama-swap",
+      (virtualClock) => (url, method) => {
+        if (method === "POST" && url.includes("/api/models/unload/")) return { body: {} }
+        if (url.endsWith("/v1/models")) {
+          if (!modelsServed) {
+            modelsServed = true
+            virtualClock.advance(550)
+          }
+          return { body: SWAP_MODELS }
         }
-        return { body: SWAP_MODELS }
-      }
-      if (url.endsWith("/running")) return { body: { running: [{ model: "swap-local-8b", state: "ready" }] } }
-      return undefined
-    })
-    vi.stubGlobal("fetch", fetch)
-    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
-    const behavior = behaviorFor("llama-swap", client, {
-      defaultContextSize: 128_000,
-      loadPollIntervalMs: 100,
-      loadPollTimeoutMs: 600,
-      sleep: async (ms) => {
-        time += ms
+        if (url.endsWith("/running")) return { body: { running: [{ model: "swap-local-8b", state: "ready" }] } }
+        return undefined
       },
-      now: () => time,
-    })
+      { loadPollTimeoutMs: 600 },
+    )
     let thrownAt = -1
     let message = ""
     try {
       await behavior.unload("swap-local-8b")
     } catch (err) {
-      thrownAt = time
+      thrownAt = clock.now()
       message = err instanceof Error ? err.message : String(err)
     }
     expect(message).toContain("timed out")
@@ -1738,35 +1752,30 @@ describe("lifecycle — llama-swap", () => {
 
   it("unload POSTs /api/models/unload/{id} and polls until the list reflects it", async () => {
     let loaded = true
-    const { fetch } = routeFetch((url, method) => {
-      if (method === "POST" && url.includes("/api/models/unload/")) {
-        loaded = false
-        return { body: {} }
-      }
-      if (url.endsWith("/running")) {
-        return { body: { running: loaded ? [{ model: "swap-local-8b", state: "ready" }] : [] } }
-      }
-      if (url.endsWith("/v1/models")) {
-        // llama-swap stops reporting the model as loaded once it is gone.
-        const models = structuredClone(SWAP_MODELS) as {
-          object: string
-          data: Array<{ id: string; status?: { value: string } }>
+    const { behavior } = setup(
+      "llama-swap",
+      () => (url, method) => {
+        if (method === "POST" && url.includes("/api/models/unload/")) {
+          loaded = false
+          return { body: {} }
         }
-        const local = models.data.find((m) => m.id === "swap-local-8b")
-        if (local?.status) local.status.value = loaded ? "loaded" : "unloaded"
-        return { body: models }
-      }
-      return undefined
-    })
-    vi.stubGlobal("fetch", fetch)
-    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
-    const behavior = behaviorFor("llama-swap", client, {
-      defaultContextSize: 128_000,
-      loadPollIntervalMs: 10,
-      loadPollTimeoutMs: 1000,
-      sleep: async () => {},
-      now: () => 0,
-    })
+        if (url.endsWith("/running")) {
+          return { body: { running: loaded ? [{ model: "swap-local-8b", state: "ready" }] : [] } }
+        }
+        if (url.endsWith("/v1/models")) {
+          // llama-swap stops reporting the model as loaded once it is gone.
+          const models = structuredClone(SWAP_MODELS) as {
+            object: string
+            data: Array<{ id: string; status?: { value: string } }>
+          }
+          const local = models.data.find((m) => m.id === "swap-local-8b")
+          if (local?.status) local.status.value = loaded ? "loaded" : "unloaded"
+          return { body: models }
+        }
+        return undefined
+      },
+      { loadPollIntervalMs: 10 },
+    )
     await behavior.unload("swap-local-8b")
     expect(loaded).toBe(false)
   })
@@ -1778,19 +1787,16 @@ describe("lifecycle — llama-swap", () => {
     }
     const local = models.data.find((m) => m.id === "swap-local-8b")
     if (local?.status) local.status.value = "unloaded"
-    const { fetch, calls } = routeFetch((url, method) => {
-      if (method === "POST" && url.includes("/api/models/unload/")) return { body: {} }
-      if (url.endsWith("/running")) return { body: { running: [] } }
-      if (url.endsWith("/v1/models")) return { body: models }
-      return undefined
-    })
-    vi.stubGlobal("fetch", fetch)
-    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
-    const behavior = behaviorFor("llama-swap", client, {
-      defaultContextSize: 128_000,
-      loadPollIntervalMs: 10,
-      loadPollTimeoutMs: 1000,
-    })
+    const { behavior, calls } = setup(
+      "llama-swap",
+      () => (url, method) => {
+        if (method === "POST" && url.includes("/api/models/unload/")) return { body: {} }
+        if (url.endsWith("/running")) return { body: { running: [] } }
+        if (url.endsWith("/v1/models")) return { body: models }
+        return undefined
+      },
+      { loadPollIntervalMs: 10 },
+    )
     await behavior.unload("swap-local-8b")
     expect(calls.some((c) => c.method === "POST")).toBe(false)
   })
@@ -1800,60 +1806,52 @@ describe("lifecycle — llama-swap", () => {
     // endpoints fail (unknown), the POST is still attempted.
     let modelsCalls = 0
     let unloaded = false
-    const { fetch, calls } = routeFetch((url, method) => {
-      if (method === "POST" && url.includes("/api/models/unload/")) {
-        unloaded = true
-        return { body: {} }
-      }
-      if (url.endsWith("/running")) return unloaded ? { body: { running: [] } } : networkError()
-      if (url.endsWith("/v1/models")) {
-        modelsCalls += 1
-        // First three calls (unload's peer check, then the status
-        // pre-check's peer + models probes) fail; the poll after the POST
-        // sees the model gone.
-        if (modelsCalls <= 3) return networkError()
-        const models = structuredClone(SWAP_MODELS) as {
-          object: string
-          data: Array<{ id: string; status?: { value: string } }>
+    const { behavior, calls } = setup(
+      "llama-swap",
+      () => (url, method) => {
+        if (method === "POST" && url.includes("/api/models/unload/")) {
+          unloaded = true
+          return { body: {} }
         }
-        const local = models.data.find((m) => m.id === "swap-local-8b")
-        if (local?.status) local.status.value = "unloaded"
-        return { body: models }
-      }
-      return undefined
-    })
-    vi.stubGlobal("fetch", fetch)
-    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
-    const behavior = behaviorFor("llama-swap", client, {
-      defaultContextSize: 128_000,
-      loadPollIntervalMs: 10,
-      loadPollTimeoutMs: 1000,
-      sleep: async () => {},
-      now: () => 0,
-    })
+        if (url.endsWith("/running")) return unloaded ? { body: { running: [] } } : networkError()
+        if (url.endsWith("/v1/models")) {
+          modelsCalls += 1
+          // First three calls (unload's peer check, then the status
+          // pre-check's peer + models probes) fail; the poll after the POST
+          // sees the model gone.
+          if (modelsCalls <= 3) return networkError()
+          const models = structuredClone(SWAP_MODELS) as {
+            object: string
+            data: Array<{ id: string; status?: { value: string } }>
+          }
+          const local = models.data.find((m) => m.id === "swap-local-8b")
+          if (local?.status) local.status.value = "unloaded"
+          return { body: models }
+        }
+        return undefined
+      },
+      { loadPollIntervalMs: 10 },
+    )
     await behavior.unload("swap-local-8b")
     expect(unloaded).toBe(true)
     expect(calls.some((c) => c.method === "POST" && c.url.includes("/api/models/unload/"))).toBe(true)
   })
 
   it("reports swap unload failures honestly", async () => {
-    // Coverage gap: the swap unload POST failure path — a 500 must surface
+    // The swap unload POST failure path — a 500 must surface
     // as "Model unload failed", not a silent success.
-    const { fetch } = routeFetch((url, method) => {
-      if (method === "POST" && url.includes("/api/models/unload/")) {
-        return { status: 500, body: { error: { message: "boom" } } }
-      }
-      if (url.endsWith("/running")) return { body: { running: [{ model: "swap-local-8b", state: "ready" }] } }
-      if (url.endsWith("/v1/models")) return { body: SWAP_MODELS }
-      return undefined
-    })
-    vi.stubGlobal("fetch", fetch)
-    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
-    const behavior = behaviorFor("llama-swap", client, {
-      defaultContextSize: 128_000,
-      loadPollIntervalMs: 10,
-      loadPollTimeoutMs: 1000,
-    })
+    const { behavior } = setup(
+      "llama-swap",
+      () => (url, method) => {
+        if (method === "POST" && url.includes("/api/models/unload/")) {
+          return { status: 500, body: { error: { message: "boom" } } }
+        }
+        if (url.endsWith("/running")) return { body: { running: [{ model: "swap-local-8b", state: "ready" }] } }
+        if (url.endsWith("/v1/models")) return { body: SWAP_MODELS }
+        return undefined
+      },
+      { loadPollIntervalMs: 10 },
+    )
     await expect(behavior.unload("swap-local-8b")).rejects.toThrow(/Model unload failed/)
   })
 
@@ -1872,72 +1870,58 @@ describe("lifecycle — llama-swap", () => {
     // Pre-check: ready (loaded). POST: 409 (a concurrent unload won) and the
     // model is already gone. Re-check: unloaded — resolve, not throw.
     let unloaded = false
-    const { fetch, calls } = routeFetch((url, method) => {
-      if (method === "POST" && url.includes("/api/models/unload/")) {
-        unloaded = true
-        return { status: 409, body: { error: { message: "already unloading" } } }
-      }
-      if (url.endsWith("/running")) {
-        return { body: { running: unloaded ? [] : [{ model: "swap-local-8b", state: "ready" }] } }
-      }
-      if (url.endsWith("/v1/models")) {
-        const models = structuredClone(SWAP_MODELS) as {
-          object: string
-          data: Array<{ id: string; status?: { value: string } }>
+    const { behavior, calls } = setup(
+      "llama-swap",
+      () => (url, method) => {
+        if (method === "POST" && url.includes("/api/models/unload/")) {
+          unloaded = true
+          return { status: 409, body: { error: { message: "already unloading" } } }
         }
-        const local = models.data.find((m) => m.id === "swap-local-8b")
-        if (local?.status) local.status.value = unloaded ? "unloaded" : "loaded"
-        return { body: models }
-      }
-      return undefined
-    })
-    vi.stubGlobal("fetch", fetch)
-    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
-    const behavior = behaviorFor("llama-swap", client, {
-      defaultContextSize: 128_000,
-      loadPollIntervalMs: 10,
-      loadPollTimeoutMs: 1000,
-      sleep: async () => {},
-      now: () => 0,
-    })
-    await expect(behavior.unload("swap-local-8b")).resolves.toBeUndefined()
+        if (url.endsWith("/running")) {
+          return { body: { running: unloaded ? [] : [{ model: "swap-local-8b", state: "ready" }] } }
+        }
+        if (url.endsWith("/v1/models")) {
+          const models = structuredClone(SWAP_MODELS) as {
+            object: string
+            data: Array<{ id: string; status?: { value: string } }>
+          }
+          const local = models.data.find((m) => m.id === "swap-local-8b")
+          if (local?.status) local.status.value = unloaded ? "unloaded" : "loaded"
+          return { body: models }
+        }
+        return undefined
+      },
+      { loadPollIntervalMs: 10 },
+    )
+    await expect(behavior.unload("swap-local-8b")).resolves.toEqual({ outcome: "unloaded" })
     expect(calls.some((c) => c.method === "POST" && c.url.includes("/api/models/unload/"))).toBe(true)
   })
 
   it("reports swap load POST failures honestly", async () => {
-    // Coverage gap: the non-timeout swapLoad failure branch.
-    const { fetch } = routeFetch((url, method) => {
-      if (method === "GET" && url.includes("/upstream/")) {
-        return { status: 500, body: { error: { message: "boom" } } }
-      }
-      if (url.endsWith("/v1/models")) return { body: SWAP_MODELS }
-      return undefined
-    })
-    vi.stubGlobal("fetch", fetch)
-    const client = new LlamaApiClient(TEST_BASE_URL, { timeoutMs: 1000 })
-    const behavior = behaviorFor("llama-swap", client, {
-      defaultContextSize: 128_000,
-      loadPollIntervalMs: 10,
-      loadPollTimeoutMs: 1000,
-    })
+    // The non-timeout swapLoad failure branch.
+    const { behavior } = setup(
+      "llama-swap",
+      () => (url, method) => {
+        if (method === "GET" && url.includes("/upstream/")) {
+          return { status: 500, body: { error: { message: "boom" } } }
+        }
+        if (url.endsWith("/v1/models")) return { body: SWAP_MODELS }
+        return undefined
+      },
+      { loadPollIntervalMs: 10 },
+    )
     await expect(behavior.load("swap-local-8b")).rejects.toThrow(/Model loading failed/)
   })
 
   it("reports swap load timeouts honestly", async () => {
-    // Coverage gap: the timeout branch of the swapLoad catch. (This test
-    // exposed a real bug: the branch checked isTimeoutError — which only
-    // recognizes RAW fetch errors — while the client always hands out
-    // classified ApiErrors, so timeouts were misreported as "failed". The
-    // fix checks ApiError.kind === "timeout".)
+    // The timeout branch of the swapLoad catch in `load.ts`.
     // The blocking upstream GET must respect its timeout and surface
     // "timed out".
     vi.stubGlobal("fetch", (input: unknown, init?: RequestInit) => {
       const url = String(input)
       if (url.includes("/upstream/")) {
         // Hang until the request timeout aborts the signal.
-        return new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")))
-        })
+        return hangingFetch(init)
       }
       if (url.endsWith("/v1/models")) {
         return Promise.resolve(
@@ -1957,8 +1941,8 @@ describe("lifecycle — llama-swap", () => {
 
   it("skips lifecycle for peer models", async () => {
     const { behavior, calls } = setup("llama-swap", { models: SWAP_MODELS })
-    await behavior.load("swap-peer-70b")
-    await behavior.unload("swap-peer-70b")
+    await expect(behavior.load("swap-peer-70b")).resolves.toEqual({ outcome: "skipped", reason: "peer" })
+    await expect(behavior.unload("swap-peer-70b")).resolves.toEqual({ outcome: "skipped", reason: "peer" })
     expect(calls.some((c) => c.method === "POST" || c.url.includes("/upstream/"))).toBe(false)
   })
 })
@@ -2126,8 +2110,17 @@ describe("lifecycle — generic", () => {
     const { behavior, calls } = setup("generic", { models: GENERIC_MODELS })
     expect(behavior.supportsLoad).toBe(false)
     expect(behavior.supportsUnload).toBe(false)
-    await behavior.load("foreign-model")
-    await behavior.unload("foreign-model")
+    await expect(behavior.load("foreign-model")).resolves.toEqual({ outcome: "skipped", reason: "unsupported" })
+    await expect(behavior.unload("foreign-model")).resolves.toEqual({ outcome: "skipped", reason: "unsupported" })
+    expect(calls).toHaveLength(0)
+  })
+
+  it("throws CancelledError when load/unload is called with an already-aborted signal", async () => {
+    const { behavior, calls } = setup("generic", { models: GENERIC_MODELS })
+    const controller = new AbortController()
+    controller.abort()
+    await expect(behavior.load("foreign-model", controller.signal)).rejects.toBeInstanceOf(CancelledError)
+    await expect(behavior.unload("foreign-model", controller.signal)).rejects.toBeInstanceOf(CancelledError)
     expect(calls).toHaveLength(0)
   })
 })

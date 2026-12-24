@@ -1,7 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import type { Plugin } from "@opencode/plugin"
 import plugin from "../../src/index"
-import { LLAMA_MODELS, LLAMA_PROPS, TEST_BASE_URL, networkError, routeFetch } from "./fixtures"
+import {
+  LLAMA_MODELS,
+  LLAMA_PROPS,
+  TEST_BASE_URL,
+  createRecordingSessionHook,
+  filteredQueueSubscribe,
+  networkError,
+  routeFetch,
+} from "./fixtures"
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -14,9 +22,9 @@ interface HostState {
   providers: Map<string, unknown>
   toolAdds: unknown[]
   disposed: string[]
-  /** Disposal names that should reject (D3 teardown test). */
+  /** Disposal names that should reject (teardown test). */
   failDisposes: Set<string>
-  /** Signals passed to event.subscribe (H1/H2 wiring-failure tests). */
+  /** Signals passed to event.subscribe (wiring-failure tests). */
   subscribeSignals: (AbortSignal | undefined)[]
   /** Names passed to session.hook, in registration order. */
   hookNames: string[]
@@ -25,9 +33,9 @@ interface HostState {
 }
 
 interface WiringFailures {
-  /** tool.transform rejects after wireLifecycle succeeded (H1). */
+  /** tool.transform rejects after wireLifecycle succeeded. */
   toolRejects?: boolean
-  /** session.hook rejects while the selection subscription is live (H2). */
+  /** session.hook rejects while the selection subscription is live. */
   hookRejects?: boolean
 }
 
@@ -59,31 +67,50 @@ function mockHost(
     state.disposed.push(name)
     if (state.failDisposes.has(name)) throw new Error(`${name} dispose exploded`)
   }
+  const sessionHook = createRecordingSessionHook({
+    reject: wiring.hookRejects,
+    onDispose: (name) => {
+      state.disposed.push(`hook:${name}`)
+      if (state.failDisposes.has(`hook:${name}`)) throw new Error(`hook:${name} dispose exploded`)
+    },
+  })
+  const providerTransforms: ((editor: {
+    get: (id: string) => unknown
+    add: (input: unknown) => void
+  }) => void)[] = []
+  const runProviderTransforms = () => {
+    for (const cb of providerTransforms) {
+      cb({
+        get: (id) => state.providers.get(id),
+        add: (input) => {
+          const record = input as { info: { id: string }; models: unknown[] }
+          state.providers.set(record.info.id, input)
+          state.added.push(record)
+        },
+      })
+    }
+  }
   const ctx = {
     options,
     provider: {
       reload: async () => {
         if (extras.reloadRejects !== undefined) throw extras.reloadRejects
         state.reloads += 1
+        runProviderTransforms()
       },
-      transform: async (cb: (editor: { get: (id: string) => unknown; add: (input: unknown) => void }) => void) => {
-        cb({
-          get: (id) => state.providers.get(id),
-          add: (input) => {
-            const record = input as { info: { id: string }; models: unknown[] }
-            state.providers.set(record.info.id, input)
-            state.added.push(record)
-          },
-        })
+      transform: async (
+        cb: (editor: { get: (id: string) => unknown; add: (input: unknown) => void }) => void,
+      ) => {
+        providerTransforms.push(cb)
+        runProviderTransforms()
         return { dispose: makeDispose("provider") }
       },
     },
     session: {
-      hook: async (name: string, callback: unknown) => {
-        state.hookNames.push(name)
-        state.hookCallbacks.set(name, callback)
-        if (wiring.hookRejects) throw new Error("hook rejected")
-        return { dispose: makeDispose(`hook:${name}`) }
+      hook: (name: string, callback: unknown) => {
+        state.hookNames = sessionHook.names
+        state.hookCallbacks = sessionHook.hooks
+        return sessionHook.hook(name, callback)
       },
       list: async () => ({ data: [], cursor: { next: null } }),
       get: async () => {
@@ -91,27 +118,9 @@ function mockHost(
       },
     },
     event: {
-      subscribe: (opts?: { signal?: AbortSignal; types?: string[] }) => {
+      subscribe: filteredQueueSubscribe(extras.initialEvents ?? [], (opts) => {
         state.subscribeSignals.push(opts?.signal)
-        const queue = [...(extras.initialEvents ?? [])]
-        return (async function* () {
-          while (queue.length > 0) {
-            const event = queue.shift()
-            // Host filtering: only subscribed types are delivered.
-            if (
-              opts?.types &&
-              !(
-                typeof event === "object" &&
-                event !== null &&
-                opts.types.includes((event as { type?: unknown }).type as string)
-              )
-            ) {
-              continue
-            }
-            yield event
-          }
-        })()
-      },
+      }),
     },
     tool: {
       transform: async (cb: (editor: { add: (tool: unknown) => void }) => void) => {
@@ -156,20 +165,18 @@ function llamaServer() {
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 describe("plugin setup wiring", () => {
-  it("discovers before registering the transform, then registers provider + tool", async () => {
+  it("registers the transform empty, then propagates discovery without waiting", async () => {
     llamaServer()
     const { ctx, state } = mockHost({ servers: [{ url: TEST_BASE_URL, name: "test" }] })
 
     const cleanup = await plugin.setup(ctx)
 
-    // The first discovery pass ran before the transform was registered, so the
-    // provider arrives with its inventory already built.
-    expect(state.added).toHaveLength(1)
+    // Setup returns before the first pass settles; the provider arrives via
+    // the change reload once discovery completes.
+    expect(state.toolAdds).toHaveLength(1)
+    await vi.waitFor(() => expect(state.added).toHaveLength(1), { timeout: 5_000 })
     expect(state.added[0]!.info.id).toBe("llama-cpp-test")
     expect(state.added[0]!.models).toHaveLength(1)
-    expect(state.toolAdds).toHaveLength(1)
-    // Registration itself never fires a reload.
-    expect(state.reloads).toBe(0)
 
     await cleanup?.()
   })
@@ -178,26 +185,20 @@ describe("plugin setup wiring", () => {
     const server = llamaServer()
     const { ctx, state } = mockHost({
       servers: [{ url: TEST_BASE_URL, name: "test" }],
-      // The config layer clamps pollIntervalMs to a sane minimum (M6); use
-      // it and wait deterministically for the poll pass instead of a fixed
-      // sleep (a fixed margin can be too short on loaded CI).
+      // Use the clamped poll interval and wait deterministically instead of a fixed sleep.
       pollIntervalMs: 1000,
     })
 
     const cleanup = await plugin.setup(ctx)
     expect(state.reloads).toBe(0)
 
-    // Change the inventory: the next poll pass must fire onChange -> reload.
     server.setModels({ object: "list", data: [{ id: "new-model", object: "model" }] })
     await vi.waitFor(() => expect(state.reloads).toBeGreaterThanOrEqual(1), { timeout: 5_000 })
 
     await cleanup?.()
     const reloadsAtCleanup = state.reloads
-    // Window longer than one poll interval: a stray poll would be visible.
     await sleep(1_100)
-    // Polling stopped: no further reloads after teardown.
     expect(state.reloads).toBe(reloadsAtCleanup)
-    // Every registration was disposed, including both hooks distinctly.
     expect(state.disposed).toEqual(expect.arrayContaining(["provider", "tool", "hook:model.request", "hook:context"]))
   })
 
@@ -225,8 +226,31 @@ describe("plugin setup wiring", () => {
 
     const cleanup = await plugin.setup(ctx)
 
-    expect(state.hookNames).toEqual(["model.request"])
+    expect(state.hookNames).toEqual(["model.request", "http.response"])
     await cleanup?.()
+  })
+
+  it("registers the prefill http.response hook by default and skips it when prefillProgress is false", async () => {
+    llamaServer()
+    const { ctx, state } = mockHost({
+      servers: [{ url: TEST_BASE_URL, name: "test" }],
+      subagentSlotGuidance: false,
+    })
+
+    const cleanup = await plugin.setup(ctx)
+    expect(state.hookNames).toContain("http.response")
+    await cleanup?.()
+    expect(state.disposed).toContain("hook:http.response")
+
+    llamaServer()
+    const off = mockHost({
+      servers: [{ url: TEST_BASE_URL, name: "test" }],
+      subagentSlotGuidance: false,
+      prefillProgress: false,
+    })
+    const cleanupOff = await plugin.setup(off.ctx)
+    expect(off.state.hookNames).toEqual(["model.request"])
+    await cleanupOff?.()
   })
 
   it("stays inactive on fatal config errors without touching the host", async () => {
@@ -243,8 +267,7 @@ describe("plugin setup wiring", () => {
   })
 
   it("stays inactive with an explicit empty server list", async () => {
-    // servers: [] is an explicit "no servers" — the plugin must not probe
-    // the default URL or register anything (gap: index.ts inactive path).
+    // servers: [] is explicit "no servers": no default probe, nothing registered.
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
     const { ctx, state } = mockHost({ servers: [] })
 
@@ -257,23 +280,22 @@ describe("plugin setup wiring", () => {
   })
 
   it("logs failing servers during setup discovery", async () => {
-    // Every server unreachable at discovery: the manager's log closure must
-    // surface the outage (gap: index.ts manager log callback).
+    // An unreachable server at discovery must surface via the manager's log closure.
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
     vi.stubGlobal("fetch", routeFetch(() => networkError()).fetch)
     const { ctx, state } = mockHost({ servers: [{ url: TEST_BASE_URL, name: "test" }] })
 
     const cleanup = await plugin.setup(ctx)
 
-    // The plugin stays active (no providers), but the outage is logged.
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining("unhealthy"))
+    await vi.waitFor(() => expect(warn).toHaveBeenCalledWith(expect.stringContaining("unhealthy")), {
+      timeout: 5_000,
+    })
     expect(state.added).toHaveLength(0)
     await cleanup?.()
   })
 
   it("logs pre-request auto-load failures through the plugin logger", async () => {
-    // A selection event for a managed model whose load fails must reach the
-    // plugin's log closure (gap: index.ts deps log callback, first failure).
+    // A failed auto-load for a managed model must reach the plugin's log closure.
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
     llamaServer() // serves the models list; the load POST is unrouted (404)
     const { ctx } = mockHost(
@@ -295,8 +317,7 @@ describe("plugin setup wiring", () => {
   })
 
   it("logs provider reload failures during polling", async () => {
-    // A rejecting provider.reload() must not become an unhandled rejection;
-    // the polling onChange catch logs it (gap: index.ts reload catch).
+    // A rejecting provider.reload() must be logged, not become an unhandled rejection.
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
     const server = llamaServer()
     const { ctx } = mockHost(
@@ -315,7 +336,6 @@ describe("plugin setup wiring", () => {
   })
 
   it("stringifies non-Error reload rejections in the polling log", async () => {
-    // Coverage gap: the String(err) branch of the reload-failure log.
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
     const server = llamaServer()
     const { ctx } = mockHost(
@@ -333,52 +353,50 @@ describe("plugin setup wiring", () => {
     await cleanup?.()
   })
 
-  it("warns when a teardown step rejects during wiring-failure rollback", async () => {
-    // H1 path PLUS a rejecting provider disposal: the rollback's own warn
-    // branch must run (gap: index.ts catch-block teardown loop).
+  it("warns when a teardown step rejects during cleanup", async () => {
+    // A rejecting provider disposal must surface via the teardown warn branch, not be swallowed.
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
     llamaServer()
-    const { ctx, state } = mockHost({ servers: [{ url: TEST_BASE_URL, name: "test" }] }, { toolRejects: true })
+    const { ctx, state } = mockHost({ servers: [{ url: TEST_BASE_URL, name: "test" }] })
     state.failDisposes.add("provider")
 
-    await expect(plugin.setup(ctx)).rejects.toThrow("tool rejected")
+    const cleanup = await plugin.setup(ctx)
+    await cleanup?.()
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("cleanup step failed"))
   })
 
-  it("tears down every registration even when one disposal rejects (D3)", async () => {
+  it("tears down every registration even when one disposal rejects", async () => {
     llamaServer()
     const { ctx, state } = mockHost({ servers: [{ url: TEST_BASE_URL, name: "test" }] })
     state.failDisposes.add("tool")
 
     const cleanup = await plugin.setup(ctx)
-    // The rejecting disposal must not abort teardown or surface as an
-    // unhandled rejection: every registration is still disposed.
+    // A rejecting disposal must not abort teardown: every registration is still disposed.
     await cleanup?.()
     expect(state.disposed).toEqual(expect.arrayContaining(["provider", "tool", "hook:model.request", "hook:context"]))
   })
 
-  it("tears down the lifecycle wiring when tool registration fails (H1)", async () => {
+  it("tears down the lifecycle wiring when tool registration fails", async () => {
     llamaServer()
     const { ctx, state } = mockHost({ servers: [{ url: TEST_BASE_URL, name: "test" }] }, { toolRejects: true })
 
     await expect(plugin.setup(ctx)).rejects.toThrow("tool rejected")
-    // The lifecycle wiring that succeeded before the failure is torn down:
-    // the selection subscription is aborted and the request hook disposed —
-    // a failed setup must not stay half-active.
+    // Lifecycle wiring that succeeded before the failure is torn down: a failed setup must not stay half-active.
     expect(state.subscribeSignals[0]?.aborted).toBe(true)
     expect(state.disposed).toContain("hook:model.request")
     expect(state.disposed).toContain("hook:context")
-    expect(state.disposed).toContain("provider")
+    // Provider transform registers after the tool, so a tool failure leaves nothing to dispose.
+    expect(state.disposed).not.toContain("provider")
   })
 
-  it("aborts the selection subscription when hook registration fails (H2)", async () => {
+  it("aborts the selection subscription when hook registration fails", async () => {
     llamaServer()
     const { ctx, state } = mockHost({ servers: [{ url: TEST_BASE_URL, name: "test" }] }, { hookRejects: true })
 
     await expect(plugin.setup(ctx)).rejects.toThrow("hook rejected")
-    // wireLifecycle aborts its own subscription before rethrowing, so the
-    // listener cannot leak for the life of the process.
+    // wireLifecycle aborts its own subscription before rethrowing, so the listener cannot leak.
     expect(state.subscribeSignals[0]?.aborted).toBe(true)
-    expect(state.disposed).toContain("provider")
+    // Provider transform registers after lifecycle, so it is never reached on this failure.
+    expect(state.disposed).not.toContain("provider")
   })
 })

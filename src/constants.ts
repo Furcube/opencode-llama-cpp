@@ -1,9 +1,7 @@
-/** Ported from pi-llama-cpp's `src/constants.ts`. */
-
 /** OpenAI-compatible endpoint prefix appended to the server base URL. */
 export const ENDPOINT_PREFIX = "/v1"
 
-/** Fallback context when no endpoint reports one and no `defaultContextSize` is set. */
+/** Last-resort context fallback, used only when the resolved `defaultContextSize` is not positive. */
 export const FALLBACK_CTX = 128_000
 
 /** Reasoning effort levels, in order; full fallback when a server cannot narrow them. */

@@ -1,5 +1,11 @@
 /** Plugin configuration types: raw inputs (`ctx.options`, env) and resolved values consumed by discovery/lifecycle. */
 
+/** Model reference as carried by session events and request hooks. */
+export interface ModelRefLike {
+  providerID: string
+  id: string
+}
+
 /** Per-server configuration as written in the plugin options (raw, unresolved). */
 export interface ServerConfigInput {
   /** Server URL. May hold several URLs separated by `;`. */
@@ -57,11 +63,12 @@ export interface PluginOptionsInput {
   autoloadOnSelect?: boolean
   /** Ensure the model is loaded before dispatching a request. Default true. */
   autoloadOnMessage?: boolean
-  /**
-   * Tell the model how many llama.cpp slots are free (per request, ephemeral)
-   * before it spawns subagents. Default true; set false to disable.
-   */
+  /** Tell the model how many llama.cpp slots are free before it spawns subagents. Default true. */
   subagentSlotGuidance?: boolean
+  /** Ask llama.cpp for prompt-progress data and show a prefill progress bar in the TUI/GUI. Default true. */
+  prefillProgress?: boolean
+  /** Uncached-token threshold for showing the prefill bar at once; below it, the bar waits 300 ms. Default 1024; 0 disables the token gate. */
+  prefillSignificantTokens?: number
   /** Model sort order. Default "asc". */
   sortBy?: "asc" | "desc"
   /** Substring filter; only models matching at least one entry are exposed. Empty means all. */
@@ -88,6 +95,8 @@ export interface PluginConfig {
   autoloadOnSelect: boolean
   autoloadOnMessage: boolean
   subagentSlotGuidance: boolean
+  prefillProgress: boolean
+  prefillSignificantTokens: number
   sortBy: "asc" | "desc"
   filter: string[]
   pollIntervalMs: number
@@ -104,7 +113,6 @@ export interface ParseResult {
   config: PluginConfig
   /** Fatal problems: `servers` was not an array (the plugin stays inactive). */
   errors: string[]
-  /** Non-fatal problems: invalid values fell back to defaults (invalid URLs
-   * dropped, unresolvable secrets, invalid scalars/overrides). */
+  /** Non-fatal problems: invalid values fell back to defaults (invalid URLs dropped, unresolvable secrets, invalid scalars/overrides). */
   warnings: string[]
 }

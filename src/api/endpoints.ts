@@ -107,7 +107,7 @@ export interface ModelEntry {
   capabilities?: ModelCapabilitiesFlags | string[]
 }
 
-/** `GET /v1/models` (and `GET /models` on llama.cpp builds). */
+/** `GET /v1/models`. */
 export interface ModelsListResponse {
   object?: string
   /** Required: `asModelsList` only returns when `data` is an array. */
@@ -125,8 +125,6 @@ export interface RunningEntry {
 export interface RunningResponse {
   running?: RunningEntry[]
 }
-
-// Runtime guards
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)

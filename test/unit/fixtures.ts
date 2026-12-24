@@ -1,14 +1,8 @@
-/**
- * Test fixtures.
- *
- * Shapes captured from a real llama.cpp-family server
- * and from pi-llama-cpp's documented endpoint contracts, sanitized:
- * TEST-NET-1 hosts (RFC 5737), fake model/build/owner names, fake sizes.
- */
+/** Test fixtures: shapes captured from a real llama.cpp-family server and pi-llama-cpp's documented endpoint contracts, sanitized (TEST-NET-1 hosts, fake names/sizes). */
 import { vi } from "vitest"
 import { parseConfig } from "../../src/config"
 import type { DiscoveryManager } from "../../src/discovery"
-import type { LifecycleDeps } from "../../src/lifecycle"
+import { LoadCoordinator, type PluginDeps } from "../../src/lifecycle"
 import type { PluginConfig } from "../../src/types"
 
 // ---------------------------------------------------------------------------
@@ -270,13 +264,7 @@ export function timeoutError(): Error {
 /** TEST-NET-1 base URL for tests (RFC 5737 — guaranteed unroutable). */
 export const TEST_BASE_URL = "http://192.0.2.10:18080"
 
-/**
- * Static router-server routes shared by the router mocks in this file and
- * the e2e sanity mock: `/health`, bare `/props`, and `/v1/models`. Each
- * mock keeps its own load/unload state model and per-model `/props`
- * handling local; only these state-free replies are shared. Returns
- * `undefined` for any other route so the caller falls through.
- */
+/** Static router-server routes shared by the router mocks here and the e2e sanity mock: `/health`, bare `/props`, and `/v1/models`. Each mock keeps its own state model and per-model `/props` handling local. Returns `undefined` for other routes so the caller falls through. */
 export function routerStaticRoutes(url: string, method: string): MockReply | undefined {
   if (method !== "GET") return undefined
   if (url.endsWith("/health")) return { body: { status: "ok" } }
@@ -288,8 +276,51 @@ export function routerStaticRoutes(url: string, method: string): MockReply | und
 /** The single model whose load state `routerServer`/`slowLoadRouter` track (their `/props` handlers only ever report it loaded). */
 const SERVED_ROUTER_MODEL = "router-model-8b"
 
-/** Extract the model id from a lifecycle POST body (`{ model }`); `undefined` when missing/unparseable. */
-function modelFromInit(init: RequestInit): string | undefined {
+/**
+ * Shared `POST /models/load|unload` dispatch for the router mocks
+ * (`routerServer`, `slowLoadRouter`, e2e sanity mock). The state model
+ * stays local behind `isKnown`/`onLoad`/`onUnload`; only the known-check,
+ * 404-on-unknown, and success reply are shared. `loadFailure`, when given,
+ * is returned for `/models/load` before the known-check. Returns
+ * `undefined` for non-POST routes and for `/models/unload` with no
+ * `onUnload`, so the caller falls through.
+ */
+export function routerLifecyclePost(
+  url: string,
+  method: string,
+  init: RequestInit,
+  options: {
+    isKnown: (modelId: string | undefined) => boolean
+    onLoad: (modelId: string) => void
+    onUnload?: (modelId: string) => void
+    loadFailure?: MockReply
+    unknownMessage?: (modelId: string | undefined) => string
+  },
+): MockReply | undefined {
+  if (method !== "POST") return undefined
+  const unknown = (modelId: string | undefined): MockReply => ({
+    status: 404,
+    body: { error: { message: options.unknownMessage ? options.unknownMessage(modelId) : "unknown model" } },
+  })
+  if (url.endsWith("/models/load")) {
+    if (options.loadFailure) return options.loadFailure
+    const modelId = modelFromInit(init)
+    if (!options.isKnown(modelId)) return unknown(modelId)
+    options.onLoad(modelId as string)
+    return { body: { success: true } }
+  }
+  if (url.endsWith("/models/unload")) {
+    if (!options.onUnload) return undefined
+    const modelId = modelFromInit(init)
+    if (!options.isKnown(modelId)) return unknown(modelId)
+    options.onUnload(modelId as string)
+    return { body: { success: true } }
+  }
+  return undefined
+}
+
+/** Extract the model id from a lifecycle POST body (`{ model }`); `undefined` when missing, non-string, or unparseable. Shared by the unit router mocks and the e2e sanity mock. */
+export function modelFromInit(init: RequestInit): string | undefined {
   if (typeof init.body !== "string") return undefined
   try {
     const parsed = JSON.parse(init.body) as { model?: unknown }
@@ -301,31 +332,25 @@ function modelFromInit(init: RequestInit): string | undefined {
 
 /**
  * Stateful router server mock shared by the tool, lifecycle, commands, and
- * diagnostics tests. POST /models/load flips `state.loaded` — but ONLY on
- * success (`postLoad: false` simulates a failing POST and leaves the model
- * unloaded) and ONLY when the body's model id is the served
- * `router-model-8b` (a missing/unknown id returns 404 without flipping);
- * POST /models/unload likewise clears it only for the served model. Per-
- * model /props reflect the state. Stubs global fetch; returns the request
- * log and the shared state.
+ * diagnostics tests. POST /models/load flips `state.loaded` only on success
+ * (`postLoad: false` simulates a failing POST) and only for the served
+ * `router-model-8b` (missing/unknown ids return 404 without flipping);
+ * unload likewise clears it only for the served model. Per-model /props
+ * reflect the state. Stubs global fetch; returns the request log and state.
  */
 export function routerServer(state: { loaded: boolean; postLoad?: boolean } = { loaded: false }) {
   const { fetch, calls } = routeFetch((url, method, init) => {
-    if (method === "POST" && url.endsWith("/models/load")) {
-      if (state.postLoad === false) return { status: 500, body: { error: { message: "no route" } } }
-      if (modelFromInit(init) !== SERVED_ROUTER_MODEL) {
-        return { status: 404, body: { error: { message: "unknown model" } } }
-      }
-      state.loaded = true
-      return { body: { success: true } }
-    }
-    if (method === "POST" && url.endsWith("/models/unload")) {
-      if (modelFromInit(init) !== SERVED_ROUTER_MODEL) {
-        return { status: 404, body: { error: { message: "unknown model" } } }
-      }
-      state.loaded = false
-      return { body: { success: true } }
-    }
+    const lifecycleReply = routerLifecyclePost(url, method, init, {
+      isKnown: (modelId) => modelId === SERVED_ROUTER_MODEL,
+      onLoad: () => {
+        state.loaded = true
+      },
+      onUnload: () => {
+        state.loaded = false
+      },
+      loadFailure: state.postLoad === false ? { status: 500, body: { error: { message: "no route" } } } : undefined,
+    })
+    if (lifecycleReply) return lifecycleReply
     const staticReply = routerStaticRoutes(url, method)
     if (staticReply) return staticReply
     if (url.includes("/props?model=")) {
@@ -340,23 +365,76 @@ export function routerServer(state: { loaded: boolean; postLoad?: boolean } = { 
   return { calls, state }
 }
 
-/**
- * LifecycleDeps with the standard per-test maps. The test suite's many
- * call sites share this single construction point (production and
- * `verify-server.ts` build their own deps).
- */
-export function makeDeps(
-  manager: DiscoveryManager,
-  config: PluginConfig,
-  log?: (message: string) => void,
-): LifecycleDeps {
+/** PluginDeps with a fresh `LoadCoordinator` — the suite's single construction point (production and `verify-server.ts` build their own). */
+export function makeDeps(manager: DiscoveryManager, config: PluginConfig, log?: (message: string) => void): PluginDeps {
   return {
     manager,
     autoloadOnSelect: config.autoloadOnSelect,
     autoloadOnMessage: config.autoloadOnMessage,
     log: log ?? (() => {}),
-    inflight: new Map(),
-    loadFailures: new Map(),
+    coordinator: new LoadCoordinator(manager),
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Shared host fakes
+// ---------------------------------------------------------------------------
+
+/** Host type-filtering: an event is delivered only when its `type` is in `types` (no `types` = deliver all). Shared by the event.subscribe fakes; live-stream mechanics stay local to each suite. */
+export function eventMatchesTypes(event: unknown, types?: readonly string[]): boolean {
+  if (!types) return true
+  return typeof event === "object" && event !== null && types.includes((event as { type?: unknown }).type as string)
+}
+
+/** One-shot `event.subscribe` fake: drains `initialEvents` once, applying host type-filtering. For suites with no live stream (index.test.ts); polling/live variants stay local. */
+export function filteredQueueSubscribe(
+  initialEvents: readonly unknown[],
+  onSubscribe?: (opts?: { signal?: AbortSignal; types?: readonly string[] }) => void,
+) {
+  return (opts?: { signal?: AbortSignal; types?: readonly string[] }) => {
+    onSubscribe?.(opts)
+    const queue = [...initialEvents]
+    return (async function* () {
+      while (queue.length > 0) {
+        const event = queue.shift()
+        if (eventMatchesTypes(event, opts?.types)) yield event
+      }
+    })()
+  }
+}
+
+export interface RecordingSessionHook {
+  /** Callbacks by hook name, in registration order. */
+  hooks: Map<string, unknown>
+  /** Hook names in registration order. */
+  names: string[]
+  /** Hook names whose dispose ran. */
+  disposed: string[]
+  hook: (name: string, callback: unknown) => Promise<{ dispose: () => Promise<void> }>
+}
+
+/** Recording `session.hook` fake: stores callbacks by name and records disposals. `reject` simulates a registration failure; `onDispose` mirrors disposal into suite-specific state. */
+export function createRecordingSessionHook(
+  options: { reject?: boolean; onDispose?: (name: string) => void } = {},
+): RecordingSessionHook {
+  const hooks = new Map<string, unknown>()
+  const names: string[] = []
+  const disposed: string[] = []
+  return {
+    hooks,
+    names,
+    disposed,
+    hook: async (name: string, callback: unknown) => {
+      names.push(name)
+      hooks.set(name, callback)
+      if (options.reject) throw new Error("hook rejected")
+      return {
+        dispose: async () => {
+          disposed.push(name)
+          options.onDispose?.(name)
+        },
+      }
+    },
   }
 }
 
@@ -364,25 +442,25 @@ export function makeDeps(
 export const configFor = (options: Record<string, unknown> = {}): PluginConfig =>
   parseConfig({ servers: [{ url: TEST_BASE_URL, name: "test" }], ...options }, {}).config
 
-/**
- * Stateful router mock with a deterministic SLOW load: per-model /props
- * answer 404 until the load POST lands, then 503 (loading) for the first
- * `slowPolls` polls, then PROPS_LOADED. Only a load POST for the served
- * `router-model-8b` counts (a missing/unknown id returns 404 and leaves
- * the load unstarted). Stubs global fetch; returns the request log and a
- * `getPolls` accessor (tests that assert the poll count).
- */
+/** `configFor` with a fast load-poll interval (5 ms, set directly — the config layer clamps it to a sane minimum) so slow-load simulations stay short. */
+export function fastLoadConfig(options: Record<string, unknown> = {}): PluginConfig {
+  const config = configFor(options)
+  config.loadPollIntervalMs = 5
+  return config
+}
+
+/** Stateful router mock with a deterministic SLOW load: per-model /props answer 404 until the load POST lands, then 503 for the first `slowPolls` polls, then PROPS_LOADED. Only a POST for the served `router-model-8b` starts it. Returns the request log and a `getPolls` accessor. */
 export function slowLoadRouter(opts: { slowPolls: number }) {
   let polls = 0
   let postDone = false
   const { fetch, calls } = routeFetch((url, method, init) => {
-    if (method === "POST" && url.endsWith("/models/load")) {
-      if (modelFromInit(init) !== SERVED_ROUTER_MODEL) {
-        return { status: 404, body: { error: { message: "unknown model" } } }
-      }
-      postDone = true
-      return { body: { success: true } }
-    }
+    const lifecycleReply = routerLifecyclePost(url, method, init, {
+      isKnown: (modelId) => modelId === SERVED_ROUTER_MODEL,
+      onLoad: () => {
+        postDone = true
+      },
+    })
+    if (lifecycleReply) return lifecycleReply
     const staticReply = routerStaticRoutes(url, method)
     if (staticReply) return staticReply
     if (url.includes("/props?model=")) {

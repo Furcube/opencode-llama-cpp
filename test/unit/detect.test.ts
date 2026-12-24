@@ -35,7 +35,6 @@ describe("detectMode", () => {
   })
 
   it("detects legacy when llama.cpp props list max_model_len", () => {
-    // llama.cpp build: build_info present, models carry max_model_len.
     expect(detectMode(LLAMA_PROPS, data(LLAMA_MODELS))).toBe("legacy")
   })
 
@@ -87,8 +86,7 @@ describe("probeServer", () => {
   })
 
   it("treats an empty /props body as a props failure (mode retention)", async () => {
-    // A proxy answering 200 + `{}` carries no discriminator; discovery must
-    // retain the known mode instead of flipping to generic on that pass.
+    // A 200 + `{}` carries no discriminator, so discovery must retain the known mode.
     const client = stub((url) => {
       if (url.endsWith("/health")) return { body: HEALTH_OK }
       if (url.endsWith("/v1/models")) return { body: LLAMA_MODELS }
@@ -101,9 +99,7 @@ describe("probeServer", () => {
   })
 
   it("treats a 200 /props with an error body as a props failure (mode retention)", async () => {
-    // A 200 carrying `{error: ...}` is a failed answer (asProps passes any
-    // JSON object through), not a mode signal: discovery must retain the
-    // known mode instead of flipping to generic on that pass.
+    // A 200 carrying `{error: ...}` is a failed answer, not a mode signal.
     const client = stub((url) => {
       if (url.endsWith("/health")) return { body: HEALTH_OK }
       if (url.endsWith("/v1/models")) return { body: LLAMA_MODELS }
@@ -130,8 +126,7 @@ describe("probeServer", () => {
   })
 
   it("tolerates a missing /health endpoint (models and props still decide)", async () => {
-    // Builds/proxies without a /health route must not be dropped: the
-    // remaining endpoints speak for the server (R-2).
+    // Builds without a /health route must not be dropped: the remaining endpoints decide.
     const client = stub((url) => {
       if (url.endsWith("/health")) return { status: 404, body: { error: { message: "not found" } } }
       if (url.endsWith("/v1/models")) return { body: LLAMA_MODELS }
@@ -146,10 +141,8 @@ describe("probeServer", () => {
     expect(result.propsFailed).toBe(false)
   })
 
-  it("downgrades health when the health route is absent and both content endpoints fail (M5)", async () => {
-    // With no /health route, the content endpoints are the only signal: both
-    // failing means the server is effectively down — "ok" would misreport it
-    // (the tool listing would show health ok next to an empty inventory).
+  it("downgrades health when the health route is absent and both content endpoints fail", async () => {
+    // With no /health route, both content endpoints failing means the server is down.
     const client = stub((url) => {
       if (url.endsWith("/health")) return { status: 404, body: { error: { message: "not found" } } }
       if (url.endsWith("/v1/models")) return { status: 500, body: { error: { message: "boom" } } }
@@ -162,8 +155,7 @@ describe("probeServer", () => {
     expect(result.propsFailed).toBe(true)
   })
 
-  it("keeps health ok when the health route is absent but models work (M5)", async () => {
-    // One working content endpoint is enough — the downgrade needs BOTH.
+  it("keeps health ok when the health route is absent but models work", async () => {
     const client = stub((url) => {
       if (url.endsWith("/health")) return { status: 404, body: { error: { message: "not found" } } }
       if (url.endsWith("/v1/models")) return { body: LLAMA_MODELS }
@@ -177,10 +169,7 @@ describe("probeServer", () => {
   })
 
   it("tolerates a /health 503 (no model loaded) when models and props work", async () => {
-    // llama.cpp answers 503 for "no model loaded / loading" (e.g. a
-    // single server started with --no-load): dropping the server here
-    // would deadlock autoload, since the model could never be selected
-    // to trigger a load. The content endpoints must decide instead.
+    // A 503 means no model loaded; dropping the server would deadlock autoload.
     const client = stub((url) => {
       if (url.endsWith("/health")) return { status: 503, body: { error: { message: "model is not loaded" } } }
       if (url.endsWith("/v1/models")) return { body: LLAMA_MODELS }
@@ -196,9 +185,7 @@ describe("probeServer", () => {
   })
 
   it("downgrades health when /health answers 503 and both content endpoints fail", async () => {
-    // Same both-endpoints-failed downgrade as the 404 case: with a 503
-    // health answer, the content endpoints are the only signal, and
-    // both failing means the server is effectively down.
+    // Same downgrade as the 404 case: both content endpoints failing means down.
     const client = stub((url) => {
       if (url.endsWith("/health")) return { status: 503, body: { error: { message: "model is not loaded" } } }
       if (url.endsWith("/v1/models")) return { status: 500, body: { error: { message: "boom" } } }
@@ -223,16 +210,14 @@ describe("probeServer", () => {
   })
 
   it("short-circuits a /health timeout as timeout", async () => {
-    // Coverage gap: healthFromError's timeout branch.
     const client = stub((url) => (url.endsWith("/health") ? timeoutError() : undefined))
     const result = await probeServer(client)
     expect(result.health).toBe("timeout")
     expect(result.models).toEqual([])
   })
 
-  it("tolerates a 2xx /health with an unparseable body (L3)", async () => {
-    // Plain-text 200 OK on /health: the server answered — only the body
-    // parse failed. Registration must not be blocked by it.
+  it("tolerates a 2xx /health with an unparseable body", async () => {
+    // A plain-text 200 on /health is still an answer; registration must not be blocked by it.
     const client = stub((url) => {
       if (url.endsWith("/health")) return { status: 200, text: "OK" }
       if (url.endsWith("/v1/models")) return { body: LLAMA_MODELS }
@@ -279,8 +264,7 @@ describe("probeServer", () => {
     })
     const result = await probeServer(client)
     expect(result.models).toEqual([])
-    // pi's detectMode semantics: llama.cpp-shaped props with an empty model
-    // list classify as single (nothing to manage either way).
+    // llama.cpp-shaped props with an empty model list classify as single.
     expect(result.mode).toBe("single")
   })
 

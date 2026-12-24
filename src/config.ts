@@ -2,17 +2,13 @@ import { FALLBACK_CTX } from "./constants.ts"
 import { normalizeServerUrl, parseUrls } from "./utils/urls.ts"
 import { uniqueId } from "./utils/unique-id.ts"
 import { resolveSecret } from "./utils/shell.ts"
-import type { ModelOverride, ParseResult, PluginConfig, ServerConfig } from "./types.ts"
+import type { ModelOverride, ParseResult, PluginConfig, PluginOptionsInput, ServerConfig } from "./types.ts"
 
-/**
- * Config parsing (pi priority): `OPENCODE_LLAMA_SERVERS` → `LLAMA_SERVER_URL`
- * → `options.servers` → default probe. Only a non-array `servers` is fatal;
- * other problems warn and fall back, so one typo cannot deactivate the plugin.
- */
+/** Config parsing: `OPENCODE_LLAMA_SERVERS` → `LLAMA_SERVER_URL` → `options.servers` → default probe. Only a non-array `servers` is fatal; other problems warn and fall back. */
 
 /** Env var holding semicolon-separated server URLs; highest priority. */
 export const ENV_SERVERS = "OPENCODE_LLAMA_SERVERS"
-/** Legacy pi-compatible env var; used when `OPENCODE_LLAMA_SERVERS` is unset or empty. */
+/** Legacy env var; used when `OPENCODE_LLAMA_SERVERS` is unset or whitespace-only. */
 export const ENV_SERVERS_LEGACY = "LLAMA_SERVER_URL"
 /** Default llama.cpp server URL probed when nothing is configured. */
 export const DEFAULT_SERVER_URL = "http://127.0.0.1:8080"
@@ -41,6 +37,8 @@ export const DEFAULTS = {
   autoloadOnSelect: true,
   autoloadOnMessage: true,
   subagentSlotGuidance: true,
+  prefillProgress: true,
+  prefillSignificantTokens: 1024,
   sortBy: "asc",
   pollIntervalMs: 30_000,
   loadPollIntervalMs: 500,
@@ -50,7 +48,46 @@ export const DEFAULTS = {
   maxOutputTokens: 32_768,
 } as const
 
-/** Parse `ctx.options` + env into a resolved {@link PluginConfig}. */
+/** Scalar option specs, in declaration order (warning order follows). `servers`/`overrides` are special-cased; interval specs carry their `min`, the timer `max` is applied in `clampInterval`, and `filter`'s default is cloned per parse. */
+type ScalarSpec =
+  | {
+      key: "autoloadOnSelect" | "autoloadOnMessage" | "subagentSlotGuidance" | "prefillProgress"
+      kind: "boolean"
+      default: boolean
+    }
+  | { key: "sortBy"; kind: "sortBy"; default: "asc" | "desc" }
+  | { key: "filter"; kind: "stringArray"; default: string[] }
+  | { key: "defaultContextSize" | "maxOutputTokens"; kind: "positiveInt"; default: number }
+  | { key: "prefillSignificantTokens"; kind: "nonNegativeInt"; default: number }
+  | {
+      key: "pollIntervalMs" | "loadPollIntervalMs" | "loadPollTimeoutMs" | "requestTimeoutMs"
+      kind: "interval"
+      min: number
+      default: number
+    }
+
+const SCALAR_SPECS: readonly ScalarSpec[] = [
+  { key: "autoloadOnSelect", kind: "boolean", default: DEFAULTS.autoloadOnSelect },
+  { key: "autoloadOnMessage", kind: "boolean", default: DEFAULTS.autoloadOnMessage },
+  { key: "subagentSlotGuidance", kind: "boolean", default: DEFAULTS.subagentSlotGuidance },
+  { key: "prefillProgress", kind: "boolean", default: DEFAULTS.prefillProgress },
+  { key: "sortBy", kind: "sortBy", default: DEFAULTS.sortBy },
+  { key: "filter", kind: "stringArray", default: [] },
+  { key: "pollIntervalMs", kind: "interval", min: MIN_POLL_INTERVAL_MS, default: DEFAULTS.pollIntervalMs },
+  { key: "loadPollIntervalMs", kind: "interval", min: MIN_LOAD_POLL_INTERVAL_MS, default: DEFAULTS.loadPollIntervalMs },
+  { key: "loadPollTimeoutMs", kind: "interval", min: MIN_LOAD_POLL_TIMEOUT_MS, default: DEFAULTS.loadPollTimeoutMs },
+  { key: "requestTimeoutMs", kind: "interval", min: MIN_REQUEST_TIMEOUT_MS, default: DEFAULTS.requestTimeoutMs },
+  { key: "defaultContextSize", kind: "positiveInt", default: DEFAULTS.defaultContextSize },
+  { key: "maxOutputTokens", kind: "positiveInt", default: DEFAULTS.maxOutputTokens },
+  { key: "prefillSignificantTokens", kind: "nonNegativeInt", default: DEFAULTS.prefillSignificantTokens },
+]
+
+/** Typed entry point for callers already holding a `PluginOptionsInput`. Adds no runtime validation beyond `parseConfig`, which validates untrusted input. */
+export function parsePluginOptions(options: PluginOptionsInput, env: NodeJS.ProcessEnv = process.env): ParseResult {
+  return parseConfig(options, env)
+}
+
+/** Parse `ctx.options` + env into a resolved {@link PluginConfig}. Accepts `unknown` because host input is untrusted; use {@link parsePluginOptions} when the input is already typed. */
 export function parseConfig(options: unknown, env: NodeJS.ProcessEnv = process.env): ParseResult {
   const errors: string[] = []
   const warnings: string[] = []
@@ -59,50 +96,34 @@ export function parseConfig(options: unknown, env: NodeJS.ProcessEnv = process.e
   const servers = resolveServers(record.servers, env, errors, warnings)
   const overrides = parseOverrides(record.overrides, warnings)
 
-  const config: PluginConfig = {
-    servers,
-    autoloadOnSelect:
-      asBoolean(record.autoloadOnSelect, "options.autoloadOnSelect", warnings) ?? DEFAULTS.autoloadOnSelect,
-    autoloadOnMessage:
-      asBoolean(record.autoloadOnMessage, "options.autoloadOnMessage", warnings) ?? DEFAULTS.autoloadOnMessage,
-    subagentSlotGuidance:
-      asBoolean(record.subagentSlotGuidance, "options.subagentSlotGuidance", warnings) ?? DEFAULTS.subagentSlotGuidance,
-    sortBy: asSortBy(record.sortBy, "options.sortBy", warnings) ?? DEFAULTS.sortBy,
-    filter: asStringArray(record.filter, "options.filter", warnings) ?? [],
-    pollIntervalMs:
-      clampInterval(
-        asPositiveInt(record.pollIntervalMs, "options.pollIntervalMs", warnings),
-        MIN_POLL_INTERVAL_MS,
-        "options.pollIntervalMs",
-        warnings,
-      ) ?? DEFAULTS.pollIntervalMs,
-    loadPollIntervalMs:
-      clampInterval(
-        asPositiveInt(record.loadPollIntervalMs, "options.loadPollIntervalMs", warnings),
-        MIN_LOAD_POLL_INTERVAL_MS,
-        "options.loadPollIntervalMs",
-        warnings,
-      ) ?? DEFAULTS.loadPollIntervalMs,
-    loadPollTimeoutMs:
-      clampInterval(
-        asPositiveInt(record.loadPollTimeoutMs, "options.loadPollTimeoutMs", warnings),
-        MIN_LOAD_POLL_TIMEOUT_MS,
-        "options.loadPollTimeoutMs",
-        warnings,
-      ) ?? DEFAULTS.loadPollTimeoutMs,
-    requestTimeoutMs:
-      clampInterval(
-        asPositiveInt(record.requestTimeoutMs, "options.requestTimeoutMs", warnings),
-        MIN_REQUEST_TIMEOUT_MS,
-        "options.requestTimeoutMs",
-        warnings,
-      ) ?? DEFAULTS.requestTimeoutMs,
-    defaultContextSize:
-      asPositiveInt(record.defaultContextSize, "options.defaultContextSize", warnings) ?? DEFAULTS.defaultContextSize,
-    maxOutputTokens:
-      asPositiveInt(record.maxOutputTokens, "options.maxOutputTokens", warnings) ?? DEFAULTS.maxOutputTokens,
-    overrides,
+  const scalars = {} as Omit<PluginConfig, "servers" | "overrides">
+  for (const spec of SCALAR_SPECS) {
+    const label = `options.${spec.key}`
+    switch (spec.kind) {
+      case "boolean":
+        scalars[spec.key] = asBoolean(record[spec.key], label, warnings) ?? spec.default
+        break
+      case "sortBy":
+        scalars.sortBy = asSortBy(record[spec.key], label, warnings) ?? spec.default
+        break
+      case "stringArray":
+        // Clone the default: a shared `[]` would leak mutations between parses.
+        scalars.filter = asStringArray(record[spec.key], label, warnings) ?? [...spec.default]
+        break
+      case "positiveInt":
+        scalars[spec.key] = asPositiveInt(record[spec.key], label, warnings) ?? spec.default
+        break
+      case "nonNegativeInt":
+        scalars[spec.key] = asNonNegativeInt(record[spec.key], label, warnings) ?? spec.default
+        break
+      case "interval":
+        scalars[spec.key] =
+          clampInterval(asPositiveInt(record[spec.key], label, warnings), spec.min, label, warnings) ?? spec.default
+        break
+    }
   }
+
+  const config: PluginConfig = { servers, ...scalars, overrides }
 
   return { config, errors, warnings }
 }
@@ -111,7 +132,7 @@ export function parseConfig(options: unknown, env: NodeJS.ProcessEnv = process.e
 
 function resolveServers(input: unknown, env: NodeJS.ProcessEnv, errors: string[], warnings: string[]): ServerConfig[] {
   const warn = (message: string) => warnings.push(message)
-  // Env wins (whitespace-only counts as unset); env is URL-only — no apiKey/headers/overrides.
+  // Env wins (whitespace-only counts as unset) and is URL-only.
   const envRaw = env[ENV_SERVERS]?.trim() || env[ENV_SERVERS_LEGACY]?.trim() || ""
   if (envRaw.length > 0) {
     const urls = parseUrls(envRaw, warn)
@@ -128,8 +149,7 @@ function resolveServers(input: unknown, env: NodeJS.ProcessEnv, errors: string[]
     return servers
   }
 
-  // Explicit list (even `[]`) means "these are the servers"; default probe only when absent.
-  // `null` is a mistake, not "no servers" (`[]` is), so warn and fall through to the default.
+  // Explicit list (even `[]`) means "these are the servers"; `null` is a mistake, not "no servers", so warn and fall through to the default.
   if (input === null) {
     warnings.push("options.servers is null — treating as unset (use [] to configure no servers)")
   }
@@ -174,7 +194,7 @@ function resolveServers(input: unknown, env: NodeJS.ProcessEnv, errors: string[]
     return servers
   }
 
-  // 3. Default probe — nothing configured.
+  // Default probe — nothing configured.
   return [makeServer(DEFAULT_SERVER_URL, "default", { headers: {} }, {}, false)]
 }
 
@@ -186,7 +206,7 @@ function pushServerOnce(
   warn: (message: string) => void,
   build: (url: string) => ServerConfig,
 ): void {
-  const url = normalizeServerUrl(rawUrl) // dedup key = client's base URL (/v1 variants collapse)
+  const url = normalizeServerUrl(rawUrl) // dedup key: /v1 variants collapse
   if (seen.has(url)) {
     warn(`Ignoring duplicate server URL '${url}'`)
     return
@@ -200,6 +220,33 @@ interface ResolvedServerSecrets {
   headers: Record<string, string>
 }
 
+/** Validate and resolve one secret value, warning and returning `undefined` on any problem. `label` supplies the warning wording. */
+function resolveSecretValue(
+  raw: unknown,
+  label: { prefix: string; subject: string; unresolvedSuffix: string },
+  warnings: string[],
+  env: NodeJS.ProcessEnv,
+): string | undefined {
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    warnings.push(`${label.prefix} ignored non-string or empty ${label.subject}`)
+    return undefined
+  }
+  if (hasControlChar(raw.trim())) {
+    warnings.push(`${label.prefix} ignored ${label.subject} containing control characters`)
+    return undefined
+  }
+  const resolved = resolveSecret(raw.trim(), env)
+  if (resolved === undefined) {
+    warnings.push(`${label.prefix} could not resolve ${label.subject} — ${label.unresolvedSuffix}`)
+    return undefined
+  }
+  if (hasControlChar(resolved)) {
+    warnings.push(`${label.prefix} ignored ${label.subject} containing control characters`)
+    return undefined
+  }
+  return resolved
+}
+
 /** Resolve a server entry's apiKey/headers once; unresolvable values are dropped with warnings. */
 function resolveServerSecrets(
   apiKeyRaw: unknown,
@@ -210,17 +257,13 @@ function resolveServerSecrets(
 ): ResolvedServerSecrets {
   const resolved: ResolvedServerSecrets = { headers: {} }
   if (apiKeyRaw !== undefined) {
-    if (typeof apiKeyRaw !== "string" || apiKeyRaw.trim().length === 0) {
-      warnings.push(`Server '${name}': ignored non-string or empty apiKey`)
-    } else if (hasControlChar(apiKeyRaw.trim())) {
-      warnings.push(`Server '${name}': ignored apiKey containing control characters`)
-    } else {
-      const apiKey = resolveSecret(apiKeyRaw.trim(), env)
-      if (apiKey === undefined) warnings.push(`Server '${name}': could not resolve apiKey — continuing without it`)
-      else if (hasControlChar(apiKey)) {
-        warnings.push(`Server '${name}': ignored apiKey containing control characters`)
-      } else resolved.apiKey = apiKey
-    }
+    const apiKey = resolveSecretValue(
+      apiKeyRaw,
+      { prefix: `Server '${name}':`, subject: "apiKey", unresolvedSuffix: "continuing without it" },
+      warnings,
+      env,
+    )
+    if (apiKey !== undefined) resolved.apiKey = apiKey
   }
   if (headers !== undefined) {
     for (const [header, rawValue] of Object.entries(headers)) {
@@ -228,19 +271,13 @@ function resolveServerSecrets(
         warnings.push(`Server '${name}': ignored invalid header name '${header}'`)
         continue
       }
-      if (typeof rawValue !== "string" || rawValue.trim().length === 0) {
-        warnings.push(`Server '${name}': ignored non-string or empty header '${header}'`)
-        continue
-      }
-      if (hasControlChar(rawValue.trim())) {
-        warnings.push(`Server '${name}': ignored header '${header}' containing control characters`)
-        continue
-      }
-      const value = resolveSecret(rawValue.trim(), env)
-      if (value === undefined) warnings.push(`Server '${name}': could not resolve header '${header}' — omitted`)
-      else if (hasControlChar(value)) {
-        warnings.push(`Server '${name}': ignored header '${header}' containing control characters`)
-      } else resolved.headers[header] = value
+      const value = resolveSecretValue(
+        rawValue,
+        { prefix: `Server '${name}':`, subject: `header '${header}'`, unresolvedSuffix: "omitted" },
+        warnings,
+        env,
+      )
+      if (value !== undefined) resolved.headers[header] = value
     }
   }
   return resolved
@@ -265,6 +302,21 @@ function makeServer(
 
 // Overrides
 
+/** Override fields, in declaration order (warning order follows). */
+type OverrideFieldSpec =
+  | { key: "contextSize" | "maxTokens"; kind: "positiveInt" }
+  | { key: "tools" | "vision" | "reasoning"; kind: "boolean" }
+  | { key: "name"; kind: "string" }
+
+const OVERRIDE_FIELDS: readonly OverrideFieldSpec[] = [
+  { key: "contextSize", kind: "positiveInt" },
+  { key: "maxTokens", kind: "positiveInt" },
+  { key: "tools", kind: "boolean" },
+  { key: "vision", kind: "boolean" },
+  { key: "reasoning", kind: "boolean" },
+  { key: "name", kind: "string" },
+]
+
 function parseOverrides(raw: unknown, warnings: string[], label = "options.overrides"): Record<string, ModelOverride> {
   const record = asRecord(raw, label, warnings)
   if (record === undefined) return {}
@@ -288,24 +340,32 @@ function parseOverrides(raw: unknown, warnings: string[], label = "options.overr
     const entry = asRecord(value, `${label}['${key}']`, warnings)
     if (entry === undefined) continue
     const override: ModelOverride = {}
-    const contextSize = asPositiveInt(entry.contextSize, `${label}['${key}'].contextSize`, warnings)
-    if (contextSize !== undefined) override.contextSize = contextSize
-    const maxTokens = asPositiveInt(entry.maxTokens, `${label}['${key}'].maxTokens`, warnings)
-    if (maxTokens !== undefined) override.maxTokens = maxTokens
-    const tools = asBoolean(entry.tools, `${label}['${key}'].tools`, warnings)
-    if (tools !== undefined) override.tools = tools
-    const vision = asBoolean(entry.vision, `${label}['${key}'].vision`, warnings)
-    if (vision !== undefined) override.vision = vision
-    const reasoning = asBoolean(entry.reasoning, `${label}['${key}'].reasoning`, warnings)
-    if (reasoning !== undefined) override.reasoning = reasoning
-    const name = asString(entry.name, `${label}['${key}'].name`, warnings)
-    if (name !== undefined) override.name = name
+    for (const field of OVERRIDE_FIELDS) {
+      const fieldLabel = `${label}['${key}'].${field.key}`
+      switch (field.kind) {
+        case "positiveInt": {
+          const parsed = asPositiveInt(entry[field.key], fieldLabel, warnings)
+          if (parsed !== undefined) override[field.key] = parsed
+          break
+        }
+        case "boolean": {
+          const parsed = asBoolean(entry[field.key], fieldLabel, warnings)
+          if (parsed !== undefined) override[field.key] = parsed
+          break
+        }
+        case "string": {
+          const parsed = asString(entry[field.key], fieldLabel, warnings)
+          if (parsed !== undefined) override[field.key] = parsed
+          break
+        }
+      }
+    }
     overrides[modelID] = override
   }
   return overrides
 }
 
-// Field validators: `undefined` for absent values, warn (never fatal) for invalid ones → defaults.
+// Field validators: `undefined` for absent, warn (never fatal) for invalid.
 
 function asRecord(value: unknown, label: string, problems: string[]): Record<string, unknown> | undefined {
   if (value === undefined) return undefined
@@ -338,6 +398,16 @@ function asPositiveInt(value: unknown, label: string, problems: string[]): numbe
   if (value === undefined) return undefined
   if (typeof value !== "number" || !Number.isFinite(value) || !Number.isInteger(value) || value <= 0) {
     problems.push(`${label} must be a positive integer`)
+    return undefined
+  }
+  return value
+}
+
+/** Non-negative integer validator: `0` is valid (it disables the prefill token gate). */
+function asNonNegativeInt(value: unknown, label: string, problems: string[]): number | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== "number" || !Number.isFinite(value) || !Number.isInteger(value) || value < 0) {
+    problems.push(`${label} must be a non-negative integer`)
     return undefined
   }
   return value

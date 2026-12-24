@@ -1,4 +1,4 @@
-/** Worker-pool map with bounded concurrency; results keep input order, rejections propagate. `undefined` items (sparse-array holes) are skipped: `fn` is not called for them and their slot stays `undefined`. */
+/** Worker-pool map with bounded concurrency; results keep input order and rejections propagate. `undefined` items are skipped and stay `undefined`. */
 export async function mapWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,
@@ -6,15 +6,22 @@ export async function mapWithConcurrency<T, R>(
 ): Promise<R[]> {
   const results: R[] = Array.from({ length: items.length })
   let nextIndex = 0
+  let failed = false
   const workerCount = Math.max(1, Math.min(Number.isFinite(concurrency) ? Math.floor(concurrency) : 1, items.length))
   await Promise.all(
     Array.from({ length: workerCount }, async () => {
       for (;;) {
+        if (failed) return
         const index = nextIndex++
         if (index >= items.length) return
         const item = items[index]
         if (item === undefined) continue
-        results[index] = await fn(item, index)
+        try {
+          results[index] = await fn(item, index)
+        } catch (err) {
+          failed = true
+          throw err
+        }
       }
     }),
   )

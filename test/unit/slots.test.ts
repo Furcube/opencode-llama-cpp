@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import type { Plugin } from "@opencode/plugin"
-import type { DiscoveryManager } from "../../src/discovery"
+import { createRecordingSessionHook, eventMatchesTypes } from "./fixtures"
 import {
   annotateSlotGuidance,
   isSessionActive,
@@ -10,6 +10,7 @@ import {
   SLOT_EVENT_TYPES,
   SLOT_GUIDANCE_MARKER,
   wireSlots,
+  type CapacityProvider,
   type SlotGuidanceEventLike,
 } from "../../src/slots"
 
@@ -66,7 +67,6 @@ describe("isSessionActive", () => {
 describe("SlotOccupancy", () => {
   it("counts every active session per provider+model and frees on release", () => {
     const occupancy = new SlotOccupancy()
-    // One root plus a busy root with two children: all four count.
     occupancy.track("root-1", { providerID: "llama-cpp-a", id: "m1" })
     occupancy.track("root-2", { providerID: "llama-cpp-a", id: "m1" })
     occupancy.track("child-1", { providerID: "llama-cpp-a", id: "m1" })
@@ -87,7 +87,7 @@ describe("SlotOccupancy", () => {
     expect(occupancy.used("llama-cpp-a", "m1")).toBe(5)
   })
 
-  it("re-tracking a session replaces its model (switchModel)", () => {
+  it("re-tracking a session replaces its model", () => {
     const occupancy = new SlotOccupancy()
     occupancy.track("ses-1", { providerID: "llama-cpp-a", id: "m1" })
     occupancy.track("ses-1", { providerID: "llama-cpp-a", id: "m2" })
@@ -134,8 +134,7 @@ describe("annotateSlotGuidance", () => {
       execute: { description: "Runs a script.", input: {} },
       read: { description: "Reads a file.", input: {} },
     })
-    expect(annotateSlotGuidance(e, capacityFor, occupancy)).toBe(true)
-    // child-1 + requester (not yet tracked) = 2 used, 2 free.
+    expect(annotateSlotGuidance(e, { capacityFor }, occupancy)).toBe(true)
     expect(e.tools.subagent!.description).toContain("2/4 slots free")
     expect(e.tools.execute!.description).toContain("2/4 slots free")
     expect(e.tools.read!.description).toBe("Reads a file.")
@@ -145,7 +144,7 @@ describe("annotateSlotGuidance", () => {
     const occupancy = new SlotOccupancy()
     occupancy.track("ses_parent", { providerID: "llama-cpp-a", id: "m1" })
     const e = event({ subagent: { description: "Spawns an agent.", input: {} } })
-    expect(annotateSlotGuidance(e, capacityFor, occupancy)).toBe(true)
+    expect(annotateSlotGuidance(e, { capacityFor }, occupancy)).toBe(true)
     expect(e.tools.subagent!.description).toContain("3/4 slots free")
   })
 
@@ -153,25 +152,24 @@ describe("annotateSlotGuidance", () => {
     const occupancy = new SlotOccupancy()
     occupancy.track("ses_parent", { providerID: "llama-cpp-a", id: "m2" })
     const e = event({ subagent: { description: "Spawns an agent.", input: {} } })
-    expect(annotateSlotGuidance(e, capacityFor, occupancy)).toBe(true)
-    // Tracked under m2, not m1: the m1 request still counts itself.
+    expect(annotateSlotGuidance(e, { capacityFor }, occupancy)).toBe(true)
     expect(e.tools.subagent!.description).toContain("3/4 slots free")
   })
 
   it("does not annotate twice", () => {
     const e = event({ subagent: { description: "Spawns an agent.", input: {} } })
-    expect(annotateSlotGuidance(e, capacityFor, new SlotOccupancy())).toBe(true)
-    expect(annotateSlotGuidance(e, capacityFor, new SlotOccupancy())).toBe(false)
+    expect(annotateSlotGuidance(e, { capacityFor }, new SlotOccupancy())).toBe(true)
+    expect(annotateSlotGuidance(e, { capacityFor }, new SlotOccupancy())).toBe(false)
     expect(e.tools.subagent!.description.match(/llama\.cpp slots/g)).toHaveLength(1)
   })
 
   it("no-ops when capacity is unknown or no spawn tool is present", () => {
     const occupancy = new SlotOccupancy()
     const unmanaged = event({ subagent: { description: "Spawns an agent.", input: {} } })
-    expect(annotateSlotGuidance(unmanaged, () => undefined, occupancy)).toBe(false)
+    expect(annotateSlotGuidance(unmanaged, { capacityFor: () => undefined }, occupancy)).toBe(false)
     expect(unmanaged.tools.subagent!.description).toBe("Spawns an agent.")
     const noTool = event({ read: { description: "Reads a file.", input: {} } })
-    expect(annotateSlotGuidance(noTool, capacityFor, occupancy)).toBe(false)
+    expect(annotateSlotGuidance(noTool, { capacityFor }, occupancy)).toBe(false)
   })
 })
 
@@ -207,20 +205,22 @@ function fakeHost(options: {
   listThrows?: boolean
   /** End the stream after the queued events instead of staying open until aborted. */
   streamEnds?: boolean
+  /** Throw from the stream after the queued events are delivered. */
+  streamThrowsAfterQueue?: boolean
+  /** Reject `session.hook` registration. */
+  hookRejects?: boolean
 }): FakeHost {
-  const hooks = new Map<string, (event: unknown) => void>()
+  const sessionHook = createRecordingSessionHook({ reject: options.hookRejects })
+  const hooks = sessionHook.hooks as Map<string, (event: unknown) => void>
   const signals: (AbortSignal | undefined)[] = []
   const subscribeTypes: string[][] = []
-  const disposed: string[] = []
+  const disposed = sessionHook.disposed
   const listCalls: Array<{ limit?: number; cursor?: string }> = []
   const pages = [...(options.listPages ?? [])]
   const liveQueue: unknown[] = []
   const ctx = {
     session: {
-      hook: async (name: string, callback: (event: unknown) => void) => {
-        hooks.set(name, callback)
-        return { dispose: async () => disposed.push(name) }
-      },
+      hook: (name: string, callback: (event: unknown) => void) => sessionHook.hook(name, callback),
       get: async ({ sessionID }: { sessionID: string }) => {
         if (options.getDelay) await options.getDelay(sessionID)
         const sequence = options.getModels?.[sessionID]
@@ -235,9 +235,10 @@ function fakeHost(options: {
         if (options.listThrows) throw new Error("list down")
         if (options.listDelay) await options.listDelay()
         if (options.listByCursor) {
-          return input?.cursor === undefined
-            ? options.listByCursor.first
-            : (options.listByCursor.byCursor[input.cursor] ?? { data: [], cursor: { next: null } })
+          if (input?.cursor === undefined) return options.listByCursor.first
+          const page = options.listByCursor.byCursor[input.cursor]
+          if (!page) throw new Error(`unknown cursor: ${input.cursor}`)
+          return page
         }
         return pages.shift() ?? { data: [], cursor: { next: null } }
       },
@@ -247,17 +248,14 @@ function fakeHost(options: {
         signals.push(opts?.signal)
         subscribeTypes.push([...(opts?.types ?? [])])
         if (options.subscribeThrows) throw new Error("event bus down")
-        const isSubscribed = (candidate: unknown): boolean =>
-          !opts?.types ||
-          (typeof candidate === "object" &&
-            candidate !== null &&
-            opts.types.includes((candidate as { type?: unknown }).type as string))
+        const isSubscribed = (candidate: unknown): boolean => eventMatchesTypes(candidate, opts?.types)
         const queue = [...(options.events ?? [])]
         return (async function* () {
           while (queue.length > 0) {
             const queued = queue.shift()
             if (isSubscribed(queued)) yield queued
           }
+          if (options.streamThrowsAfterQueue) throw new Error("stream exploded")
           if (options.streamEnds) return
           // Live stream: stay open until the caller aborts, like the host.
           while (!opts?.signal?.aborted) {
@@ -283,10 +281,10 @@ function fakeHost(options: {
   }
 }
 
-const managerFor = (slots: number | undefined): DiscoveryManager =>
-  ({
-    stateFor: (providerID: string) => (providerID === "llama-cpp-a" ? { extra: { m1: { slots } } } : undefined),
-  }) as unknown as DiscoveryManager
+const capacityProviderFor = (slots: number | undefined): CapacityProvider => ({
+  capacityFor: (providerID: string, modelID: string) =>
+    providerID === "llama-cpp-a" && modelID === "m1" ? slots : undefined,
+})
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 10))
 
@@ -299,15 +297,10 @@ const annotateWith = (host: FakeHost, sessionID = "ses_parent"): SlotGuidanceEve
   return e
 }
 
-const managerForModels = (slotsByModel: Record<string, number>): DiscoveryManager =>
-  ({
-    stateFor: (providerID: string) =>
-      providerID === "llama-cpp-a"
-        ? {
-            extra: Object.fromEntries(Object.entries(slotsByModel).map(([id, slots]) => [id, { slots }])),
-          }
-        : undefined,
-  }) as unknown as DiscoveryManager
+const capacityProviderForModels = (slotsByModel: Record<string, number>): CapacityProvider => ({
+  capacityFor: (providerID: string, modelID: string) =>
+    providerID === "llama-cpp-a" ? slotsByModel[modelID] : undefined,
+})
 
 const annotateWithModel = (host: FakeHost, modelID: string, sessionID = "ses_parent"): SlotGuidanceEventLike => {
   const e: SlotGuidanceEventLike = {
@@ -320,20 +313,12 @@ const annotateWithModel = (host: FakeHost, modelID: string, sessionID = "ses_par
 }
 
 describe("wireSlots", () => {
-  it("subscribes to exactly the event types parseSlotEvent recognizes", async () => {
+  it("subscribes to exactly SLOT_EVENT_TYPES (derived from the parse table)", async () => {
     const host = fakeHost({})
-    await wireSlots(host.ctx, managerFor(4), () => {})
+    await wireSlots(host.ctx, capacityProviderFor(4), () => {})
     expect(host.subscribeTypes).toHaveLength(1)
     expect(host.subscribeTypes[0]).toEqual([...SLOT_EVENT_TYPES])
-    // Every subscribed type parses (with a well-formed payload); an
-    // unsubscribed type does not.
-    for (const type of SLOT_EVENT_TYPES) {
-      const payload =
-        type === "session.model.selected"
-          ? { type, data: { sessionID: "ses_1", model: { providerID: "llama-cpp-a", id: "m1" } } }
-          : { type, data: { sessionID: "ses_1" } }
-      expect(parseSlotEvent(payload)).toBeDefined()
-    }
+    // An unlisted type does not parse.
     expect(parseSlotEvent({ type: "session.step.started", data: { sessionID: "ses_1" } })).toBeUndefined()
   })
 
@@ -345,9 +330,8 @@ describe("wireSlots", () => {
       ],
       sessions: { ses_child: { model: { providerID: "llama-cpp-a", id: "m1" } } },
     })
-    const cleanup = await wireSlots(host.ctx, managerFor(4), () => {})
+    const cleanup = await wireSlots(host.ctx, capacityProviderFor(4), () => {})
     await flush()
-    // Child released; only the requester counts.
     expect(annotateWith(host).tools.subagent!.description).toContain("3/4 slots free")
     await cleanup()
     expect(host.signals[0]?.aborted).toBe(true)
@@ -366,9 +350,8 @@ describe("wireSlots", () => {
         },
       ],
     })
-    await wireSlots(host.ctx, managerFor(4), () => {})
+    await wireSlots(host.ctx, capacityProviderFor(4), () => {})
     await flush()
-    // Seeded active session + requester = 2 used.
     expect(annotateWith(host).tools.subagent!.description).toContain("2/4 slots free")
   })
 
@@ -377,7 +360,7 @@ describe("wireSlots", () => {
       events: [executionEvent("session.execution.started", "ses_bad")],
       sessions: { ses_bad: new Error("gone") },
     })
-    await wireSlots(host.ctx, managerFor(4), () => {})
+    await wireSlots(host.ctx, capacityProviderFor(4), () => {})
     await flush()
     expect(annotateWith(host).tools.subagent!.description).toContain("3/4 slots free")
   })
@@ -391,7 +374,7 @@ describe("wireSlots", () => {
       sessions: { ses_child: { model: { providerID: "llama-cpp-a", id: "m1" } } },
       getDelay: () => new Promise((resolve) => (resolveGet = resolve)),
     })
-    await wireSlots(host.ctx, managerFor(4), () => {})
+    await wireSlots(host.ctx, capacityProviderFor(4), () => {})
     await flush()
     resolveGet(undefined)
     await flush()
@@ -406,9 +389,8 @@ describe("wireSlots", () => {
       ],
       sessions: { ses_child: { model: { providerID: "llama-cpp-a", id: "m1" } } },
     })
-    const cleanup = await wireSlots(host.ctx, managerFor(4), () => {})
+    const cleanup = await wireSlots(host.ctx, capacityProviderFor(4), () => {})
     await flush()
-    // Child tracked, then released by deletion; only the requester counts.
     expect(annotateWith(host).tools.subagent!.description).toContain("3/4 slots free")
     await cleanup()
   })
@@ -424,17 +406,44 @@ describe("wireSlots", () => {
       ],
       sessions: { ses_child: { model: { providerID: "llama-cpp-a", id: "m1" } } },
     })
-    await wireSlots(host.ctx, managerFor(4), () => {})
+    await wireSlots(host.ctx, capacityProviderFor(4), () => {})
     await flush()
-    // Child moved to m2, so the m1 request sees only itself.
     expect(annotateWith(host).tools.subagent!.description).toContain("3/4 slots free")
   })
 
   it("stops annotating when the event subscription dies", async () => {
     const logs: string[] = []
     const host = fakeHost({ subscribeThrows: true })
-    await wireSlots(host.ctx, managerFor(4), (message) => logs.push(message))
+    await wireSlots(host.ctx, capacityProviderFor(4), (message) => logs.push(message))
     expect(logs.some((line) => line.includes("slot tracker stopped"))).toBe(true)
+    expect(annotateWith(host).tools.subagent!.description).toBe("Spawns an agent.")
+  })
+
+  it("logs and stops annotating when the event stream throws mid-iteration", async () => {
+    const logs: string[] = []
+    const host = fakeHost({
+      events: [executionEvent("session.execution.started", "ses_child")],
+      sessions: { ses_child: { model: { providerID: "llama-cpp-a", id: "m1" } } },
+      streamThrowsAfterQueue: true,
+    })
+    await wireSlots(host.ctx, capacityProviderFor(4), (message) => logs.push(message))
+    await vi.waitFor(() =>
+      expect(logs.some((line) => line.includes("slot tracker stopped") && line.includes("stream exploded"))).toBe(true),
+    )
+    expect(annotateWith(host).tools.subagent!.description).toBe("Spawns an agent.")
+  })
+
+  it("rejects and aborts the event subscription when hook registration fails", async () => {
+    const host = fakeHost({
+      events: [executionEvent("session.execution.started", "ses_child")],
+      sessions: { ses_child: { model: { providerID: "llama-cpp-a", id: "m1" } } },
+      hookRejects: true,
+    })
+    await expect(wireSlots(host.ctx, capacityProviderFor(4), () => {})).rejects.toThrow("hook rejected")
+    expect(host.signals[0]?.aborted).toBe(true)
+    host.emit(executionEvent("session.execution.started", "ses_child"))
+    await flush()
+    expect(host.signals[0]?.aborted).toBe(true)
     expect(annotateWith(host).tools.subagent!.description).toBe("Spawns an agent.")
   })
 
@@ -451,26 +460,44 @@ describe("wireSlots", () => {
         },
       ],
     })
-    await wireSlots(host.ctx, managerFor(4), () => {})
+    await wireSlots(host.ctx, capacityProviderFor(4), () => {})
     await flush()
     expect(host.listCalls).toHaveLength(2)
     expect(host.listCalls[1]?.cursor).toBe("p2")
-    // Both seeded sessions + requester = 3 used.
     expect(annotateWith(host).tools.subagent!.description).toContain("1/4 slots free")
   })
 
   it("keeps annotating from live events when seeding fails", async () => {
     const logs: string[] = []
     const host = fakeHost({ listThrows: true })
-    await wireSlots(host.ctx, managerFor(4), (message) => logs.push(message))
+    await wireSlots(host.ctx, capacityProviderFor(4), (message) => logs.push(message))
     await flush()
     expect(logs.some((line) => line.includes("slot seed failed"))).toBe(true)
     expect(annotateWith(host).tools.subagent!.description).toContain("3/4 slots free")
   })
 
+  it("keeps annotating from the partial seed when a later page cursor is unknown", async () => {
+    const logs: string[] = []
+    const host = fakeHost({
+      listByCursor: {
+        first: {
+          data: [{ id: "ses_active", model: { providerID: "llama-cpp-a", id: "m1" }, time: { busy: 200, idle: 100 } }],
+          cursor: { next: "bogus" },
+        },
+        byCursor: {},
+      },
+    })
+    await wireSlots(host.ctx, capacityProviderFor(4), (message) => logs.push(message))
+    await flush()
+    // The unknown cursor throws, but the first page was already tracked and the hook still goes live.
+    expect(logs.some((line) => line.includes("slot seed failed"))).toBe(true)
+    expect(host.listCalls.map((call) => call.cursor)).toEqual([undefined, "bogus"])
+    expect(annotateWith(host).tools.subagent!.description).toContain("2/4 slots free")
+  })
+
   it("stops annotating when the iterator ends normally", async () => {
     const host = fakeHost({ streamEnds: true })
-    await wireSlots(host.ctx, managerFor(4), () => {})
+    await wireSlots(host.ctx, capacityProviderFor(4), () => {})
     await flush()
     expect(annotateWith(host).tools.subagent!.description).toBe("Spawns an agent.")
   })
@@ -486,12 +513,10 @@ describe("wireSlots", () => {
       ],
       listDelay: () => new Promise((resolve) => listResolvers.push(resolve)),
     })
-    await wireSlots(host.ctx, managerFor(4), () => {})
-    // Seed is still in flight: no annotation yet.
+    await wireSlots(host.ctx, capacityProviderFor(4), () => {})
     expect(annotateWith(host).tools.subagent!.description).toBe("Spawns an agent.")
     listResolvers.forEach((resolve) => resolve(undefined))
     await flush()
-    // Seeded active session + requester = 2 used.
     expect(annotateWith(host).tools.subagent!.description).toContain("2/4 slots free")
   })
 
@@ -506,12 +531,11 @@ describe("wireSlots", () => {
       sessions: { ses_child: { model: { providerID: "llama-cpp-a", id: "m1" } } },
       getDelay: () => new Promise((resolve) => getResolvers.push(resolve)),
     })
-    await wireSlots(host.ctx, managerFor(4), () => {})
+    await wireSlots(host.ctx, capacityProviderFor(4), () => {})
     await flush()
     expect(getResolvers).toHaveLength(2)
     getResolvers.forEach((resolve) => resolve(undefined))
     await flush()
-    // Second execution tracked: child + requester = 2 used.
     expect(annotateWith(host).tools.subagent!.description).toContain("2/4 slots free")
   })
 
@@ -528,12 +552,11 @@ describe("wireSlots", () => {
       sessions: { ses_child: { model: { providerID: "llama-cpp-a", id: "m1" } } },
       getDelay: () => new Promise((resolve) => getResolvers.push(resolve)),
     })
-    await wireSlots(host.ctx, managerFor(4), () => {})
+    await wireSlots(host.ctx, capacityProviderFor(4), () => {})
     await flush()
     expect(getResolvers).toHaveLength(1)
     getResolvers.forEach((resolve) => resolve(undefined))
     await flush()
-    // Lookup said m1, but the selection said m2: m1 sees only the requester.
     expect(annotateWith(host).tools.subagent!.description).toContain("3/4 slots free")
   })
 
@@ -549,10 +572,9 @@ describe("wireSlots", () => {
       ],
       listDelay: () => new Promise((resolve) => listResolvers.push(resolve)),
     })
-    const cleanup = await wireSlots(host.ctx, managerFor(4), () => {})
+    const cleanup = await wireSlots(host.ctx, capacityProviderFor(4), () => {})
     await cleanup()
-    // The seed finishes after teardown; it must neither page on nor flip
-    // the hook back on.
+    // A seed finishing after teardown must neither page on nor flip the hook back on.
     listResolvers.forEach((resolve) => resolve(undefined))
     await flush()
     await flush()
@@ -579,14 +601,12 @@ describe("wireSlots", () => {
       },
       getDelay: () => new Promise((resolve) => getResolvers.push(resolve)),
     })
-    await wireSlots(host.ctx, managerForModels({ m1: 4, m2: 4, m3: 4 }), () => {})
+    await wireSlots(host.ctx, capacityProviderForModels({ m1: 4, m2: 4, m3: 4 }), () => {})
     await flush()
     expect(getResolvers).toHaveLength(1)
-    // First lookup goes stale (execution already ended); its pending m2
-    // selection must be dropped once the resolution drains.
+    // The first lookup goes stale; its pending m2 selection must be dropped once the resolution drains.
     getResolvers[0]!(undefined)
     await flush()
-    // Idle selection is dropped (untracked, nothing pending), then restart.
     host.emit({
       type: "session.model.selected",
       data: { sessionID: "ses_child", model: { providerID: "llama-cpp-a", id: "m3" } },
@@ -597,7 +617,6 @@ describe("wireSlots", () => {
     expect(getResolvers).toHaveLength(2)
     getResolvers[1]!(undefined)
     await flush()
-    // Tracked under the fresh m3 lookup: an m3 request sees child + itself.
     expect(annotateWithModel(host, "m3").tools.subagent!.description).toContain("2/4 slots free")
   })
 
@@ -620,12 +639,10 @@ describe("wireSlots", () => {
         },
       },
     })
-    await wireSlots(host.ctx, managerFor(4), () => {})
+    await wireSlots(host.ctx, capacityProviderFor(4), () => {})
     await flush()
-    // undefined -> A -> B, then A repeats and paging stops (no fourth call).
     expect(host.listCalls).toHaveLength(3)
     expect(host.listCalls.map((call) => call.cursor)).toEqual([undefined, "A", "B"])
-    // Three seeded sessions + requester = 4 used, and the hook is live.
     expect(annotateWith(host).tools.subagent!.description).toContain("0/4 slots free")
   })
 
@@ -644,12 +661,10 @@ describe("wireSlots", () => {
         },
       },
     })
-    await wireSlots(host.ctx, managerFor(4), () => {})
+    await wireSlots(host.ctx, capacityProviderFor(4), () => {})
     await flush()
-    // undefined -> A, then A repeats immediately and paging stops.
     expect(host.listCalls).toHaveLength(2)
     expect(host.listCalls.map((call) => call.cursor)).toEqual([undefined, "A"])
-    // Two seeded sessions + requester = 3 used, and the hook is live.
     expect(annotateWith(host).tools.subagent!.description).toContain("1/4 slots free")
   })
 })

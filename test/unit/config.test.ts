@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest"
-import { DEFAULTS, DEFAULT_SERVER_URL, ENV_SERVERS, ENV_SERVERS_LEGACY, parseConfig } from "../../src/config"
+import {
+  DEFAULTS,
+  DEFAULT_SERVER_URL,
+  ENV_SERVERS,
+  ENV_SERVERS_LEGACY,
+  parseConfig,
+  parsePluginOptions,
+} from "../../src/config"
 import type { PluginConfig } from "../../src/types"
 
 // A name that cannot exist in the ambient environment, for negative cases.
@@ -11,6 +18,8 @@ const expectDefaults = (config: PluginConfig) => {
   expect(config.autoloadOnSelect).toBe(DEFAULTS.autoloadOnSelect)
   expect(config.autoloadOnMessage).toBe(DEFAULTS.autoloadOnMessage)
   expect(config.subagentSlotGuidance).toBe(DEFAULTS.subagentSlotGuidance)
+  expect(config.prefillProgress).toBe(DEFAULTS.prefillProgress)
+  expect(config.prefillSignificantTokens).toBe(DEFAULTS.prefillSignificantTokens)
   expect(config.sortBy).toBe(DEFAULTS.sortBy)
   expect(config.filter).toEqual([])
   expect(config.pollIntervalMs).toBe(DEFAULTS.pollIntervalMs)
@@ -21,6 +30,16 @@ const expectDefaults = (config: PluginConfig) => {
   expect(config.maxOutputTokens).toBe(DEFAULTS.maxOutputTokens)
   expect(config.overrides).toEqual({})
 }
+
+describe("parsePluginOptions", () => {
+  it("delegates typed input to parseConfig with the same result", () => {
+    const typed = parsePluginOptions({ servers: [{ url: "http://typed:1", name: "typed" }], sortBy: "desc" }, {})
+    const untyped = parse({ servers: [{ url: "http://typed:1", name: "typed" }], sortBy: "desc" })
+    expect(typed).toEqual(untyped)
+    expect(typed.config.servers[0]!.name).toBe("typed")
+    expect(typed.config.sortBy).toBe("desc")
+  })
+})
 
 describe("parseConfig — defaults", () => {
   it("falls back to the default probe server with all defaults", () => {
@@ -58,17 +77,14 @@ describe("parseConfig — servers from options", () => {
   it("normalizes URLs (including trailing /v1) and keeps the explicit flag", () => {
     const { config, errors } = parse({ servers: [{ url: "  http://127.0.0.1:8080/v1/// " }] })
     expect(errors).toEqual([])
-    // M3: server URLs are normalized at parse time with the SAME normalizer
-    // the HTTP client uses — trailing /v1 is stripped, so the stored URL and
-    // the endpoint can never drift.
+    // Stored URLs use the client's normalizer, so `/v1` stripping cannot drift.
     expect(config.servers).toEqual([
       { url: "http://127.0.0.1:8080", name: "server-1", headers: {}, overrides: {}, explicit: true },
     ])
   })
 
-  it("de-duplicates /v1 variants of the same server (M3)", () => {
-    // http://h and http://h/v1 are ONE server (the client strips /v1): they
-    // must not become two providers with byte-identical baseURLs.
+  it("de-duplicates /v1 variants of the same server", () => {
+    // http://h and http://h/v1 are one server (the client strips /v1).
     const { config, warnings } = parse({
       servers: [{ url: "http://127.0.0.1:8080" }, { url: "http://127.0.0.1:8080/v1" }],
     })
@@ -77,7 +93,7 @@ describe("parseConfig — servers from options", () => {
     expect(warnings.some((w) => w.includes("duplicate"))).toBe(true)
   })
 
-  it("de-duplicates /v1 variants in env URLs too (M3)", () => {
+  it("de-duplicates /v1 variants in env URLs too", () => {
     const { config, warnings } = parse(undefined, { [ENV_SERVERS]: "http://127.0.0.1:8080;http://127.0.0.1:8080/v1" })
     expect(config.servers).toHaveLength(1)
     expect(warnings.some((w) => w.includes("duplicate"))).toBe(true)
@@ -92,9 +108,8 @@ describe("parseConfig — servers from options", () => {
     expect(warnings.some((w) => w.includes("duplicate"))).toBe(true)
   })
 
-  it("treats servers: null as unset with a warning, not fatal (M11)", () => {
-    // null is a JSON mistake (template leftover), not an explicit "no servers"
-    // — that is []. It warns and falls through to the default probe.
+  it("treats servers: null as unset with a warning, not fatal", () => {
+    // null is a JSON mistake, not an explicit "no servers" ([] is). It warns and falls through to the default probe.
     const { config, errors, warnings } = parse({ servers: null })
     expect(errors).toEqual([])
     expect(config.servers).toHaveLength(1)
@@ -131,8 +146,7 @@ describe("parseConfig — servers from options", () => {
   })
 
   it("keeps explicit servers authoritative: invalid URLs do not trigger the default probe", () => {
-    // Explicit configuration wins over the default probe even when it resolves
-    // to nothing — silently probing 127.0.0.1 would mask the misconfiguration.
+    // Explicit configuration wins even when it resolves to nothing; probing 127.0.0.1 would mask the misconfiguration.
     const { config, errors, warnings } = parse({ servers: [{ url: "garbage" }] })
     expect(errors).toEqual([])
     expect(config.servers).toHaveLength(0)
@@ -158,12 +172,10 @@ describe("parseConfig — servers from options", () => {
   })
 
   it("reports malformed server entries", () => {
-    // A non-array servers option is a resolution failure: fatal.
     const { errors } = parse({ servers: "not-an-array" })
     expect(errors).toContain("options.servers must be an array")
 
-    // Malformed ENTRIES are dropped with warnings, not fatal (D1): one bad
-    // entry must not deactivate the valid ones.
+    // Malformed entries are dropped with warnings, not fatal.
     const missingUrl = parse({ servers: [{ url: "http://good:1" }, { name: "x" }] })
     expect(missingUrl.errors).toEqual([])
     expect(missingUrl.config.servers.map((s) => s.url)).toEqual(["http://good:1"])
@@ -230,7 +242,6 @@ describe("parseConfig — server URLs from env", () => {
   })
 
   it("treats an env var with only invalid URLs as authoritative (no default-probe fallback)", () => {
-    // B3: a typo in the env var must not silently probe 127.0.0.1.
     const { config, errors, warnings } = parse({}, { [ENV_SERVERS]: "garbage" })
     expect(errors).toEqual([])
     expect(config.servers).toEqual([])
@@ -238,7 +249,6 @@ describe("parseConfig — server URLs from env", () => {
   })
 
   it("consults the legacy var when OPENCODE_LLAMA_SERVERS is whitespace-only", () => {
-    // B4: whitespace-only counts as unset, so the legacy var is still used.
     const { config } = parse({}, { [ENV_SERVERS]: "   ", [ENV_SERVERS_LEGACY]: "http://legacy:1" })
     expect(config.servers.map((s) => s.url)).toEqual(["http://legacy:1"])
   })
@@ -314,7 +324,6 @@ describe("parseConfig — secrets", () => {
   })
 
   it("treats empty env secrets as unresolvable", () => {
-    // A var set to "" must not silently become an empty apiKey/header.
     const { config, warnings } = parse(
       { servers: [{ url: "http://a:1", apiKey: "$EMPTY_KEY", headers: { "X-Empty": "$EMPTY_KEY" } }] },
       { EMPTY_KEY: "" },
@@ -365,6 +374,23 @@ describe("parseConfig — scalar options", () => {
     expect(config.subagentSlotGuidance).toBe(DEFAULTS.subagentSlotGuidance)
   })
 
+  it("applies prefill settings, including a 0 threshold that disables the token gate", () => {
+    const { config, errors, warnings } = parse({ prefillProgress: false, prefillSignificantTokens: 0 })
+    expect(errors).toEqual([])
+    expect(warnings).toEqual([])
+    expect(config.prefillProgress).toBe(false)
+    expect(config.prefillSignificantTokens).toBe(0)
+  })
+
+
+  it("warns and keeps the default when prefillSignificantTokens is negative or fractional", () => {
+    for (const bad of [-1, 1.5, "1024"]) {
+      const { config, warnings } = parse({ prefillSignificantTokens: bad })
+      expect(warnings).toContain("options.prefillSignificantTokens must be a non-negative integer")
+      expect(config.prefillSignificantTokens).toBe(DEFAULTS.prefillSignificantTokens)
+    }
+  })
+
   it("applies configured values", () => {
     const { config, errors } = parse({
       autoloadOnSelect: false,
@@ -403,15 +429,13 @@ describe("parseConfig — scalar options", () => {
       defaultContextSize: Number.NaN,
       maxOutputTokens: Infinity,
     })
-    // Optional scalars are never fatal — they fall back to defaults with warnings.
     expect(errors).toEqual([])
     expect(warnings).toHaveLength(9)
     expectDefaults(config)
   })
 
-  it("clamps below-minimum polling intervals with a warning (M6)", () => {
-    // A near-zero interval would hammer servers with full probe passes; the
-    // reentrancy guard alone does not rate-limit.
+  it("clamps below-minimum polling intervals with a warning", () => {
+    // A near-zero interval would hammer servers with full probe passes.
     const { config, errors, warnings } = parse({ pollIntervalMs: 1, loadPollIntervalMs: 5 })
     expect(errors).toEqual([])
     expect(config.pollIntervalMs).toBe(1000)
@@ -420,7 +444,7 @@ describe("parseConfig — scalar options", () => {
     expect(warnings.some((w) => w.includes("loadPollIntervalMs=5 is below the sane minimum"))).toBe(true)
   })
 
-  it("leaves at-or-above-minimum polling intervals untouched (M6)", () => {
+  it("leaves at-or-above-minimum polling intervals untouched", () => {
     const { config, warnings } = parse({ pollIntervalMs: 1000, loadPollIntervalMs: 100 })
     expect(config.pollIntervalMs).toBe(1000)
     expect(config.loadPollIntervalMs).toBe(100)
@@ -532,7 +556,6 @@ describe("parseConfig — overrides", () => {
     expect(warnings.some((e) => e.includes("contextSize must be a positive integer"))).toBe(true)
     expect(warnings.some((e) => e.includes("tools must be a boolean"))).toBe(true)
     expect(warnings.some((e) => e.includes("name must be a non-empty string"))).toBe(true)
-    // Valid fields of an otherwise-invalid entry survive.
     expect(config.overrides["model-b"]).toEqual({})
   })
 

@@ -1,4 +1,4 @@
-/** Single place for server-URL handling (pi `ServerUrl`), so parser/validators cannot drift. */
+/** Single place for server-URL handling, so parser/validators cannot drift. */
 
 /** Trims surrounding whitespace and strips trailing slashes. */
 export function normalize(raw: string): string {
@@ -6,10 +6,9 @@ export function normalize(raw: string): string {
 }
 
 /**
- * Single normalizer for client and provider base URLs: trim, strip trailing
- * slashes, then repeated trailing `/v1` segments (matched case-insensitively,
- * and slashes left behind). Unparseable input falls through unchanged apart
- * from the trim/trailing-slash normalization above.
+ * Single normalizer for client/provider base URLs: trim, strip trailing
+ * slashes, then repeated trailing `/v1` segments (case-insensitive, with
+ * slashes left behind). Unparseable input falls through after trim/slash-strip.
  */
 export function normalizeServerUrl(raw: string): string {
   const url = normalize(raw)
@@ -19,14 +18,20 @@ export function normalizeServerUrl(raw: string): string {
   } catch {
     return url
   }
-  // Only trailing `/v1` pathname segments (a bare host named `v1` has none).
+  // Trailing `/v1` pathname segments only (a bare host named `v1` has none);
+  // strip slashes and `/v1` alternately until stable, so `/v1//v1` fully dedups.
   let pathname = parsed.pathname
-  while (/\/v1$/i.test(pathname)) pathname = pathname.slice(0, -3)
-  pathname = pathname.replace(/\/+$/, "") // slashes left by `/v1` removal
-  // Always reconstruct from the parsed URL: `new URL` lowercases scheme/host,
-  // so case variants dedup to one provider. Query/fragment are dropped
-  // (unreachable via validated config); auth preserved for direct callers.
-  const auth = parsed.username !== "" ? `${parsed.username}${parsed.password !== "" ? `:${parsed.password}` : ""}@` : ""
+  for (;;) {
+    const next = pathname.replace(/\/+$/, "").replace(/\/v1$/i, "")
+    if (next === pathname) break
+    pathname = next
+  }
+  // Reconstruct from the parsed URL: `new URL` lowercases scheme/host, so
+  // case variants dedup to one provider. Query/fragment dropped; auth kept.
+  const auth =
+    parsed.username !== "" || parsed.password !== ""
+      ? `${parsed.username}${parsed.password !== "" ? `:${parsed.password}` : ""}@`
+      : ""
   return `${parsed.protocol}//${auth}${parsed.host}${pathname}`
 }
 
@@ -47,7 +52,7 @@ export function isValid(url: string): boolean {
   }
 }
 
-/** Split on `;`, normalize, drop empty/invalid (warned, not thrown — pi parity). */
+/** Split on `;`, normalize, drop empty/invalid (warned, not thrown). */
 export function parseUrls(raw: string, warn: (message: string) => void): string[] {
   return raw
     .split(";")

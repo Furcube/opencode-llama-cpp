@@ -1,8 +1,4 @@
-/**
- * Server-reported positive int: truncates floats (host `limit` is `Schema.Int`);
- * malformed/non-positive yields `undefined` so callers fall through. Unlike
- * config `asPositiveInt`, this is silent and truncates.
- */
+/** Server-reported positive int: truncates floats; malformed/non-positive yields `undefined` so callers fall through. Unlike config parsing, this is silent. */
 export function coerceServerPositiveInt(value: unknown): number | undefined {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return undefined
   const truncated = Math.trunc(value)

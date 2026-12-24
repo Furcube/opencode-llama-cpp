@@ -1,7 +1,7 @@
 import type { ModelOverride } from "../types.ts"
 
 /** The least-specific override key, always merged as the base layer. */
-export const WILDCARD_OVERRIDE_KEY = "*"
+const WILDCARD_OVERRIDE_KEY = "*"
 
 /**
  * Layer every matching key least→most specific, field by field: prefix keys
@@ -23,7 +23,13 @@ export function findOverrideForModel(
   matching.sort((a, b) => a.specificity - b.specificity)
   let result: ModelOverride | undefined
   for (const { key } of matching) {
-    result = { ...result, ...overrides[key] }
+    // Explicit `undefined` fields must not clobber a defined value from a
+    // less-specific layer (parseOverrides drops them; direct callers may not).
+    const layer: ModelOverride = {}
+    for (const [field, value] of Object.entries(overrides[key] ?? {})) {
+      if (value !== undefined) (layer as Record<string, unknown>)[field] = value
+    }
+    result = { ...result, ...layer }
   }
   return result
 }

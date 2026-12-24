@@ -1,18 +1,10 @@
-/**
- * E2E: the lifecycle (load/unload/switch) against the e2e target — a REAL
- * server (`LLAMA_E2E_URL`) or the sanity mock. This is the "dangerous"
- * surface, deliberately included. The suite does NOT detect dangerous vs safe
- * URLs: in REAL mode it always runs against the configured URL. Capability
- * gaps are reported as explicit runtime skips (`ctx.skip` with a reason),
- * never silent passes — so a skip is visibly a skip, and the feature matrix
- * below records what the target supports and what the run exercised.
- */
+/** E2E: the lifecycle (load/unload/switch) against the e2e target — a real server or the sanity mock. This is the dangerous surface, deliberately included: no dangerous-vs-safe URL detection, and capability gaps are explicit runtime skips, never silent passes. */
 import { beforeAll, describe, expect, it } from "vitest"
-import type { ServerBehavior } from "../../src/servers/behavior"
+import type { CoreBehavior } from "../../src/servers/behavior"
 import { E2E_MODE, discoverE2e } from "./helpers"
 
 describe("e2e: lifecycle against the e2e target", () => {
-  let behavior: ServerBehavior
+  let behavior: CoreBehavior
   let modelIDs: string[]
 
   beforeAll(async () => {
@@ -24,7 +16,6 @@ describe("e2e: lifecycle against the e2e target", () => {
     if (modelIDs.length === 0) {
       throw new Error("e2e: server discovered no models — lifecycle e2e needs at least one")
     }
-    // Feature matrix — records what this target supports and what the run exercises.
     console.log(
       `[e2e:${E2E_MODE}] feature matrix: mode=${behavior.mode} ` +
         `load=${behavior.supportsLoad ? "yes" : "no"} unload=${behavior.supportsUnload ? "yes" : "no"} ` +

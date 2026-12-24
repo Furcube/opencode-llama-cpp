@@ -1,18 +1,10 @@
 /**
  * E2E helpers — the only place in the test suite allowed to touch a real
- * server.
- *
- * Two modes, chosen by `LLAMA_E2E_URL`:
- * - REAL: the variable is set — run against that server (the only mode that
- *   verifies a real server).
- * - SANITY: the variable is unset — run against an in-process MOCK router
- *   server (installed by setup.ts). This verifies the e2e harness + pipeline
- *   wiring, NOT a real server.
- *
- * There is deliberately NO dangerous-vs-safe URL detection: in REAL mode the
- * suite always runs its full set (including lifecycle load/unload/switch)
- * against the configured URL. Point the variable at a test server; the suite
- * does not second-guess it.
+ * server. Two modes, by `LLAMA_E2E_URL`: REAL runs against that server;
+ * SANITY runs against an in-process mock (installed by setup.ts) and verifies
+ * harness + pipeline wiring, not a real server. There is deliberately NO
+ * dangerous-vs-safe URL detection: REAL always runs its full set, including
+ * lifecycle load/unload/switch, against the configured URL.
  */
 import { parseConfig } from "../../src/config"
 import { DiscoveryManager } from "../../src/discovery"

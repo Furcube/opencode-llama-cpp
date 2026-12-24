@@ -1,7 +1,6 @@
 import type { Model } from "@opencode/schema/model"
 
-// `variants[].settings.reasoningEffort` becomes `reasoning_effort` in the
-// request body — the field llama.cpp chat templates consume (pi parity).
+// `reasoningEffort` is sent as `reasoning_effort`, the field chat templates consume.
 /** One effort variant per supported level. */
 export function effortVariants(levels: readonly string[]): Model.Variant[] {
   return levels.map((level) => ({

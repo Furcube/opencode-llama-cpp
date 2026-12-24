@@ -5,6 +5,7 @@ import {
   behaviorOptions,
   buildModels,
   buildProviderInfo,
+  createEmptyState,
   discoverInto,
   DiscoveryManager,
   mergedOverrides,
@@ -54,18 +55,7 @@ const llamaRouter = () => (url: string) => {
 
 const stateFor = (config: PluginConfig): ServerState => {
   const server = config.servers[0]!
-  return {
-    server,
-    providerID: providerIdFor(server.name),
-    health: "unreachable",
-    mode: "generic",
-    models: [],
-    extra: {},
-    refreshedAt: undefined,
-    providerInfo: buildProviderInfo(server, providerIdFor(server.name)),
-    hash: "",
-    failing: false,
-  }
+  return createEmptyState(server, providerIdFor(server.name))
 }
 
 // ---------------------------------------------------------------------------
@@ -137,7 +127,7 @@ const behaviorForRouter = (
 }
 
 describe("buildModels", () => {
-  it("sanitizes malformed created values into released time (M2)", async () => {
+  it("sanitizes malformed created values into released time", async () => {
     // Model `created` is server-reported: strings/non-positives must not
     // leak into time.released (the host schema is Int).
     const behavior = behaviorForRouter(
@@ -200,7 +190,6 @@ describe("buildModels", () => {
       enabled: true,
     })
     expect(models[0]!.cost).toEqual([])
-    // Reasoning model (caps.reasoning=true): effort variants for every level.
     expect(models[0]!.variants).toEqual([
       { id: "minimal", settings: { reasoningEffort: "minimal" } },
       { id: "low", settings: { reasoningEffort: "low" } },
@@ -209,7 +198,7 @@ describe("buildModels", () => {
       { id: "xhigh", settings: { reasoningEffort: "xhigh" } },
       { id: "max", settings: { reasoningEffort: "max" } },
     ])
-    expect(models[0]!.body).toBeUndefined()
+    expect(models[0]!.body).toEqual({ return_progress: true })
   })
 
   it("builds no variants and a thinking-disabled body for non-reasoning models", async () => {
@@ -223,7 +212,34 @@ describe("buildModels", () => {
     )
     const { models } = await buildModels("p", modelsList.data as never[], behavior, configFor(), {})
     expect(models[0]!.variants).toEqual([])
-    expect(models[0]!.body).toEqual({ chat_template_kwargs: { enable_thinking: false } })
+    expect(models[0]!.body).toEqual({ chat_template_kwargs: { enable_thinking: false }, return_progress: true })
+  })
+
+  it("omits return_progress when prefillProgress is false", async () => {
+    const behavior = behaviorForRouter(
+      (url) => (url.endsWith("/v1/models") ? { body: LLAMA_MODELS } : undefined),
+      "legacy",
+    )
+    const { models } = await buildModels(
+      "p",
+      LLAMA_MODELS.data as never[],
+      behavior,
+      configFor({ prefillProgress: false }),
+      {},
+    )
+    expect(models[0]!.body).toBeUndefined()
+  })
+
+  it("omits return_progress for llama-swap peers", async () => {
+    const behavior = behaviorForRouter(
+      (url) => (url.endsWith("/v1/models") ? { body: SWAP_MODELS } : undefined),
+      "llama-swap",
+    )
+    const { models } = await buildModels("p", SWAP_MODELS.data as never[], behavior, configFor(), {})
+    const byId = Object.fromEntries(models.map((m) => [m.id, m.body]))
+    expect(byId["swap-local-8b"]).toEqual({ return_progress: true })
+    // Peers still get the thinking-disabled body; only return_progress is withheld.
+    expect(byId["swap-peer-70b"]).toEqual({ chat_template_kwargs: { enable_thinking: false } })
   })
 
   it("defaults unknown tool support to false, not true", async () => {
@@ -249,8 +265,7 @@ describe("buildModels", () => {
   })
 
   it("skips the thinking-disabled body on generic servers", async () => {
-    // Generic (unknown-shape) servers get neither variants nor the
-    // llama.cpp-specific chat template kwargs.
+    // This plain model reports no reasoning: generic defaults give no variants and no thinking-disabled body.
     const modelsList = {
       object: "list",
       data: [{ id: "plain-model", object: "model" }],
@@ -283,7 +298,6 @@ describe("buildModels", () => {
   })
 
   it("keeps detected context over the contextSize override", async () => {
-    // meta.n_ctx is reported (16384); the override is a default and must not win.
     const config = configFor({ overrides: { "test-model-7b": { contextSize: 8192 } } })
     const behavior = behaviorForRouter(
       (url) => {
@@ -383,8 +397,7 @@ describe("buildModels", () => {
   })
 
   it("still registers a model with capabilities: null", async () => {
-    // `capabilities: null` must degrade to undetected capabilities, not
-    // throw in isEmbeddingModel and drop the model from the inventory.
+    // `capabilities: null` must degrade to undetected, not throw and drop the model.
     const modelsList = {
       object: "list",
       data: [{ id: "null-caps", object: "model", capabilities: null }],
@@ -519,16 +532,12 @@ describe("discoverInto", () => {
   })
 
   it("retains mode AND model definitions through a transient /props failure", async () => {
-    // Regression (review issue 2): behaviorFor/hashOf used probe.mode, so a
-    // props blip degraded the inventory (fallback context, dropped body
-    // overlay) and caused two reloads despite mode retention. The retained
-    // state.mode must drive the inventory build too.
+    // Regression: a props blip must not degrade the inventory (fallback context, dropped body overlay) despite mode retention.
     const modelsList = {
       object: "list",
       data: [{ id: "plain-model", object: "model", max_model_len: 8192, capabilities: { reasoning: false } }],
     }
-    // Minimal props: build_info (legacy detection) without modalities, so the
-    // props-up and props-down passes must produce identical definitions.
+    // Minimal props (legacy detection, no modalities): props-up and props-down passes must produce identical definitions.
     const minimalProps = { build_info: "test-build 0.0.0" }
     let propsDown = false
     const { fetch } = routeFetch((url) => {
@@ -547,7 +556,7 @@ describe("discoverInto", () => {
     expect(await discoverInto(state, config, client, () => {})).toBe(true)
     expect(state.mode).toBe("legacy")
     expect(state.models[0]!.limit.context).toBe(8192)
-    expect(state.models[0]!.body).toEqual({ chat_template_kwargs: { enable_thinking: false } })
+    expect(state.models[0]!.body).toEqual({ chat_template_kwargs: { enable_thinking: false }, return_progress: true })
     expect(state.models[0]!.variants).toEqual([])
 
     propsDown = true
@@ -558,7 +567,7 @@ describe("discoverInto", () => {
     expect(state.health).toBe("ok")
     expect(state.failing).toBe(false) // a props blip is not an outage
     expect(state.models[0]!.limit.context).toBe(8192)
-    expect(state.models[0]!.body).toEqual({ chat_template_kwargs: { enable_thinking: false } })
+    expect(state.models[0]!.body).toEqual({ chat_template_kwargs: { enable_thinking: false }, return_progress: true })
     expect(state.models[0]!.variants).toEqual([])
 
     propsDown = false
@@ -566,9 +575,8 @@ describe("discoverInto", () => {
     expect(state.mode).toBe("legacy")
   })
 
-  it("retains the mode through an empty-body 2xx /props response (L1)", async () => {
-    // A proxy answering /props with 200 + empty body must not flip a known
-    // mode to generic: the props did not answer usefully.
+  it("retains the mode through an empty-body 2xx /props response", async () => {
+    // An empty 200 on /props must not flip a known mode to generic.
     let propsEmpty = false
     const { fetch } = routeFetch((url) => {
       if (url.endsWith("/health")) return { body: { status: "ok" } }
@@ -692,7 +700,7 @@ describe("DiscoveryManager", () => {
     })
 
     await manager.discoverAll()
-    expect(changes).toBe(0) // initial pass does not fire onChange
+    expect(changes).toBe(0)
 
     expect(await manager.poll()).toBe(false) // identical
     expect(changes).toBe(0)
@@ -714,8 +722,7 @@ describe("DiscoveryManager", () => {
         changes++
       },
     })
-    // A stopped manager must stay quiet: a poll that discovers the first
-    // inventory reports the change but fires no provider reload.
+    // A stopped manager reports the change but fires no provider reload.
     manager.stop()
     expect(await manager.poll()).toBe(true)
     expect(changes).toBe(0)
@@ -735,8 +742,7 @@ describe("DiscoveryManager", () => {
     expect(changes).toBe(0)
     manager.start(60_000)
     try {
-      // Inventory is unchanged (hash already updated), but the pending
-      // reload must fire now that the manager is running again.
+      // Inventory is unchanged, but the pending reload must fire now.
       expect(await manager.poll()).toBe(false)
       expect(changes).toBe(1)
     } finally {
@@ -777,7 +783,7 @@ describe("DiscoveryManager", () => {
 
     await Promise.all([manager.poll(), manager.poll()])
 
-    expect(changes).toBe(0) // identical inventory: no change, no reload
+    expect(changes).toBe(0)
     // Change the underlying inventory, then poll concurrently again.
     stubServer((url) => {
       if (url.endsWith("/health")) return { body: { status: "ok" } }
@@ -892,10 +898,8 @@ describe("per-server overrides", () => {
     await manager.discoverAll()
     const behavior = manager.behaviorFor("llama-cpp-test")
     expect(behavior).toBeDefined()
-    // Server-specific override wins over the global wildcard.
-    expect(await behavior!.toolsSupported("router-model-8b")).toBe(true)
-    // Global wildcard still applies to other models on the server.
-    expect(await behavior!.toolsSupported("router-loaded-8b")).toBe(false)
+    expect((await behavior!.resolveModel("router-model-8b")).tools.value).toBe(true)
+    expect((await behavior!.resolveModel("router-loaded-8b")).tools.value).toBe(false)
   })
 
   it("applies the wildcard default in buildModels", async () => {
@@ -908,8 +912,7 @@ describe("per-server overrides", () => {
   })
 
   it("merges server overrides field-by-field over global ones", () => {
-    // Same model key in both layers: fields compose (server wins per field),
-    // so a global contextSize + per-server maxTokens both survive.
+    // Same model key in both layers: fields compose, server wins per field.
     const config = parseConfig(
       {
         overrides: { qwen: { contextSize: 65536 } },

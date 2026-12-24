@@ -32,7 +32,7 @@ describe("resolveSecret", () => {
     expect(resolveSecret("$HOME", { HOME: "/map/home" })).toBe("/map/home")
   })
 
-  it("treats an empty value in the injected map as authoritative (issue 3)", () => {
+  it("treats an empty value in the injected map as authoritative", () => {
     const key = "TEST_EMPTY_AUTHORITY"
     const previous = process.env[key]
     process.env[key] = "from-process"
@@ -76,6 +76,13 @@ describe("resolveSecret", () => {
   it("returns undefined for missing variables", () => {
     expect(resolveSecret(`$${MISSING_VAR}`, {})).toBeUndefined()
     expect(resolveSecret(`\${${MISSING_VAR}}`, {})).toBeUndefined()
+  })
+
+  it("returns undefined for Object.prototype member names instead of crashing", () => {
+    expect(resolveSecret("$__proto__", {})).toBeUndefined()
+    expect(resolveSecret("$constructor", {})).toBeUndefined()
+    expect(resolveSecret("$toString", {})).toBeUndefined()
+    expect(resolveSecret("${__proto__}", {})).toBeUndefined()
   })
 
   it("returns undefined for malformed references", () => {

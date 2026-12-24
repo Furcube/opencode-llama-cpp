@@ -2,10 +2,7 @@ import { ApiError, LlamaApiClient } from "../api/client.ts"
 import type { ModelEntry, PropsResponse } from "../api/endpoints.ts"
 import { coerceServerPositiveInt } from "../utils/numbers.ts"
 
-/**
- * `llama-swap` (`src`), `router` (`role`), `legacy`/`single` (llama.cpp shape,
- * split by positive `max_model_len` on first model), else `generic` (unmanaged).
- */
+/** Server mode, classified by `src`, `role`, then llama.cpp shape (positive first-model `max_model_len` → legacy, else single); else generic. */
 export type ServerMode = "llama-swap" | "router" | "legacy" | "single" | "generic"
 
 /** Server reachability/auth state from the probe pass. */
@@ -24,12 +21,12 @@ export interface ProbeResult {
   propsFailed: boolean
 }
 
-/** Classify from already-fetched data (pi order): `src: llama-swap` → `role: router` → llama.cpp shape (positive first-model `max_model_len` → legacy, else single) → generic. */
+/** Classify from already-fetched data: `src: llama-swap` → `role: router` → llama.cpp shape (positive first-model `max_model_len` → legacy, else single) → generic. */
 export function detectMode(props: PropsResponse | undefined, models: readonly ModelEntry[]): ServerMode {
   if (props?.src === "llama-swap") return "llama-swap"
   if (props?.role === "router") return "router"
   if (props && ("build_info" in props || "model_path" in props)) {
-    // pi parity: only first model consulted; affects context chains only.
+    // Only the first model is consulted; this affects context chains only.
     const first = models[0]
     if (first && coerceServerPositiveInt(first.max_model_len) !== undefined) return "legacy"
     return "single"
@@ -37,13 +34,7 @@ export function detectMode(props: PropsResponse | undefined, models: readonly Mo
   return "generic"
 }
 
-/**
- * One probe pass (pi auth policy): `/health` first — failure short-circuits,
- * except 404 (no health route) and 503 (no model loaded), where `/v1/models`
- * + `/props` decide (dropping such servers would deadlock autoload). Either
- * content endpoint returning 401/403 marks unauthorized; other `/props`
- * failures are tolerated.
- */
+/** One probe pass: `/health` first — failure short-circuits, except 404/503, where `/v1/models` + `/props` decide. A 401/403 on either content endpoint marks unauthorized; other `/props` failures are tolerated. */
 export async function probeServer(client: LlamaApiClient): Promise<ProbeResult> {
   let health: ServerHealth
   let healthDeferred = false
@@ -96,6 +87,6 @@ function healthFromError(err: unknown): ServerHealth {
     if (err.kind === "unauthorized") return "unauthorized"
     if (err.kind === "timeout") return "timeout"
   }
-  // Pi parity: any other /health failure → "unreachable" (callers keep last-known-good). 404/503 and 2xx empty bodies are handled earlier.
+  // Any other /health failure → "unreachable" (callers keep last-known-good). 404/503 and 2xx empty bodies are handled earlier.
   return "unreachable"
 }

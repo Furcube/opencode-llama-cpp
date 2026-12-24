@@ -14,11 +14,7 @@ import {
   type RunningResponse,
 } from "./endpoints.ts"
 
-/**
- * HTTP client (pi's `src/api/client.ts`, plain `fetch`; only `tool.ts` uses Effect).
- * Errors: 401/403 → `unauthorized`; timeout-abort → `timeout`; network → `unreachable`;
- * other non-2xx → `http`; 2xx unparseable/unexpected body → `invalid_response` (JSON paths only).
- */
+/** HTTP client using plain `fetch`. Errors: 401/403 → `unauthorized`; timeout abort → `timeout`; network → `unreachable`; other non-2xx → `http`; unparseable 2xx body → `invalid_response` (JSON paths only). */
 
 export type ApiErrorKind = "unauthorized" | "timeout" | "unreachable" | "http" | "invalid_response"
 
@@ -97,35 +93,23 @@ export class LlamaApiClient {
     }
   }
 
-  /**
-   * `GET /props` (never loads a model). Unlike `propsForModel`, a JSON
-   * non-object (or empty) body returns `undefined` instead of throwing, so
-   * `probeServer` can mark `propsFailed` and retain mode rather than treat it
-   * as a transport failure. A non-JSON 2xx body still throws `invalid_response`
-   * from `getRaw`.
-   */
+  /** `GET /props` (never loads a model). JSON non-object/empty → `undefined` (so `probeServer` retains mode); non-JSON 2xx still throws `invalid_response`. */
   async props(): Promise<PropsResponse | undefined> {
     return asProps(await this.getRaw("/props"))
   }
 
-  /**
-   * `GET /props?model=<id>&autoload=false` (probe never loads). Memoized per
-   * model; `{ live: true }` bypasses/refreshes. Caller-bound probes
-   * (any `signal`/`timeoutMs`) bypass regardless of `live` — same as `models()`.
-   */
+  /** `GET /props?model=<id>&autoload=false` (probe never loads). Memoized per model; `{ live: true }` bypasses/refreshes. Caller-bound probes (any `signal`/`timeoutMs`) bypass regardless. */
   async propsForModel(modelId: string, opts?: { live?: boolean } & RequestOptions): Promise<PropsResponse> {
-    // Caller-bound: neither serve from nor write to the memo (cached promise may outlive the caller's deadline/abort).
-    if (opts?.signal !== undefined || opts?.timeoutMs !== undefined) {
-      return this.fetchPropsForModel(modelId, opts)
-    }
-    return this.memoizeLive(
-      () => this.propsCache.get(modelId),
-      (entry) => {
-        if (entry) this.propsCache.set(modelId, entry)
-        else this.propsCache.delete(modelId)
+    return this.memoized(
+      {
+        get: () => this.propsCache.get(modelId),
+        set: (entry) => {
+          if (entry) this.propsCache.set(modelId, entry)
+          else this.propsCache.delete(modelId)
+        },
       },
       () => this.fetchPropsForModel(modelId, opts),
-      opts?.live,
+      opts,
     )
   }
 
@@ -138,29 +122,31 @@ export class LlamaApiClient {
     return props
   }
 
-  /**
-   * `GET /v1/models`. Cached until invalidated (lifecycle + each discovery pass);
-   * `{ live: true }` bypasses/refreshes. Caller-bound probes bypass regardless
-   * of `live`, exactly as in `propsForModel()`.
-   */
+  /** `GET /v1/models`. Cached until invalidated (lifecycle changes, each discovery pass); `{ live: true }` bypasses/refreshes. Caller-bound probes bypass regardless of `live`. */
   async models(opts?: { live?: boolean } & RequestOptions): Promise<ModelEntry[]> {
-    if (opts?.signal !== undefined || opts?.timeoutMs !== undefined) return this.fetchModels(opts)
-    return this.memoizeLive(
-      () => this.modelsCache,
-      (entry) => {
-        this.modelsCache = entry
+    return this.memoized(
+      {
+        get: () => this.modelsCache,
+        set: (entry) => {
+          this.modelsCache = entry
+        },
       },
-      () => this.fetchModels(),
-      opts?.live,
+      () => this.fetchModels(opts),
+      opts,
     )
   }
 
-  /**
-   * Shared memo for `propsForModel`/`models` (unbound fetches only). A failed
-   * live refresh restores the previous entry instead of deleting it — but not
-   * if it already rejected (would poison the cache); identity check after
-   * marking this entry rejected, so a stale rejection can't clear a newer entry.
-   */
+  /** Shared memo entry point for `propsForModel`/`models`. Caller-bound probes (any `signal`/`timeoutMs`) bypass the memo entirely — neither serve from nor write to it. */
+  private memoized<T>(
+    cacheAccess: { get: () => MemoEntry<T> | undefined; set: (entry: MemoEntry<T> | undefined) => void },
+    fetch: () => Promise<T>,
+    opts?: { live?: boolean } & RequestOptions,
+  ): Promise<T> {
+    if (opts?.signal !== undefined || opts?.timeoutMs !== undefined) return fetch()
+    return this.memoizeLive(cacheAccess.get, cacheAccess.set, fetch, opts?.live)
+  }
+
+  /** Shared memo for unbound fetches. A failed live refresh restores the previous entry (unless it already rejected); the identity check stops a stale rejection clearing a newer entry. */
   private memoizeLive<T>(
     get: () => MemoEntry<T> | undefined,
     set: (entry: MemoEntry<T> | undefined) => void,
@@ -213,7 +199,7 @@ export class LlamaApiClient {
     await this.postRaw("/models/unload", { model: modelId }, opts)
   }
 
-  /** llama-swap load: blocking `GET /upstream/<id>` (callers bound with load timeout); invalidate caches like the POSTs. */
+  /** llama-swap load: blocking `GET /upstream/<id>` (callers bound it with the load timeout); invalidates caches like the POSTs. */
   async swapLoad(modelId: string, opts?: RequestOptions): Promise<void> {
     await this.getStatusOnly(`/upstream/${encodeURIComponent(modelId)}`, opts)
     this.invalidateCaches()
@@ -223,8 +209,6 @@ export class LlamaApiClient {
   async swapUnload(modelId: string, opts?: RequestOptions): Promise<void> {
     await this.postRaw(`/api/models/unload/${encodeURIComponent(modelId)}`, undefined, opts)
   }
-
-  // Internals
 
   private async getRaw(path: string, opts?: RequestOptions): Promise<unknown> {
     return this.request("GET", path, undefined, opts?.timeoutMs, opts?.signal)

@@ -1,16 +1,19 @@
 import { Plugin } from "@opencode/plugin"
-import { parseConfig } from "./config.ts"
+import { parsePluginOptions } from "./config.ts"
 import { wireCommands, type CommandRegistration } from "./commands.ts"
 import { DiscoveryManager, applyState } from "./discovery.ts"
-import { wireLifecycle, type EnsureLoadedResult, type LifecycleDeps } from "./lifecycle.ts"
+import type { SetupContext } from "./host.ts"
+import { LoadCoordinator, wireLifecycle, type PluginDeps } from "./lifecycle.ts"
+import type { PluginOptionsInput } from "./types.ts"
 import { wireTool, type ToolRegistration } from "./tool.ts"
 import { wireSlots } from "./slots.ts"
+import { wirePrefill } from "./prefill.ts"
 import { teardownAll } from "./utils/teardown.ts"
 
 const PREFIX = "[opencode-llama-cpp]"
 
 /** Provider transform registration handle. */
-type ProviderRegistration = Awaited<ReturnType<Plugin.Context["provider"]["transform"]>>
+type ProviderRegistration = Awaited<ReturnType<SetupContext["provider"]["transform"]>>
 
 /** Shared plugin logger: prefix every warning with the plugin tag. */
 const warn = (message: string) => console.warn(`${PREFIX} ${message}`)
@@ -22,6 +25,7 @@ const logTeardownFailure = (reason: unknown) => console.warn(`${PREFIX} cleanup 
 async function teardownRegistrations(registrations: {
   cleanupLifecycle: (() => Promise<void>) | undefined
   cleanupSlots: (() => Promise<void>) | undefined
+  cleanupPrefill: (() => Promise<void>) | undefined
   providerRegistration: ProviderRegistration | undefined
   toolRegistration: ToolRegistration | undefined
   commandRegistration: CommandRegistration | undefined
@@ -30,6 +34,7 @@ async function teardownRegistrations(registrations: {
     [
       () => registrations.cleanupLifecycle?.() ?? Promise.resolve(),
       () => registrations.cleanupSlots?.() ?? Promise.resolve(),
+      () => registrations.cleanupPrefill?.() ?? Promise.resolve(),
       () => registrations.providerRegistration?.dispose() ?? Promise.resolve(),
       () => registrations.toolRegistration?.dispose() ?? Promise.resolve(),
       () => registrations.commandRegistration?.dispose() ?? Promise.resolve(),
@@ -38,11 +43,13 @@ async function teardownRegistrations(registrations: {
   )
 }
 
-/** llama.cpp for OpenCode: discover models, register one provider per server, poll, auto-load, expose `llama_models`, register the `llama-refresh`/`llama-diag` commands, and (when enabled) subagent slot guidance. */
+/** llama.cpp for OpenCode: discover models, register one provider per server, poll, auto-load, expose `llama_models`, register the `llama-refresh`/`llama-diag` commands, and (when enabled) subagent slot guidance and prefill progress. */
 export default Plugin.define({
   id: "opencode-plugin-llama-cpp",
   async setup(ctx) {
-    const { config, errors, warnings } = parseConfig(ctx.options)
+    // Host options are untyped; cast at this boundary only — `parseConfig`
+    // validates untrusted input at runtime.
+    const { config, errors, warnings } = parsePluginOptions(ctx.options as PluginOptionsInput)
     for (const warning of warnings) warn(warning)
     if (errors.length > 0) {
       console.error(`${PREFIX} invalid configuration, staying inactive: ${errors.join("; ")}`)
@@ -59,58 +66,64 @@ export default Plugin.define({
       onChange: () => ctx.provider.reload(),
     })
 
-    // First pass before registering (transform editor is synchronous).
-    // Deliberate: blocks setup for a complete inventory, not an empty one.
-    await manager.discoverAll()
-
-    // Hoisted so mid-wiring failure can tear down what succeeded — never half-active.
-    let providerRegistration: ProviderRegistration | undefined
-    let cleanupLifecycle: (() => Promise<void>) | undefined
-    let cleanupSlots: (() => Promise<void>) | undefined
-    let toolRegistration: ToolRegistration | undefined
-    let commandRegistration: CommandRegistration | undefined
+    // Mutable registrations, updated per wiring step, so a mid-wiring
+    // failure tears down exactly what succeeded — never half-active.
+    const registrations: Parameters<typeof teardownRegistrations>[0] = {
+      cleanupLifecycle: undefined,
+      cleanupSlots: undefined,
+      cleanupPrefill: undefined,
+      providerRegistration: undefined,
+      toolRegistration: undefined,
+      commandRegistration: undefined,
+    }
     try {
-      providerRegistration = await ctx.provider.transform((editor) => {
-        for (const state of manager.state()) applyState(editor, state)
-      })
-      const deps: LifecycleDeps = {
+      // Register discovery-independent wiring first: commands/RPC must not
+      // wait on a dead server's request timeout.
+      const deps: PluginDeps = {
         manager,
         autoloadOnSelect: config.autoloadOnSelect,
         autoloadOnMessage: config.autoloadOnMessage,
         log: warn,
-        inflight: new Map<string, Promise<EnsureLoadedResult>>(),
-        loadFailures: new Map<string, { at: number; error: string }>(),
+        coordinator: new LoadCoordinator(manager),
       }
-      const cleanup = await wireLifecycle(ctx, deps)
-      cleanupLifecycle = cleanup
+      registrations.cleanupLifecycle = await wireLifecycle(ctx, deps)
       if (config.subagentSlotGuidance) {
-        cleanupSlots = await wireSlots(ctx, manager, warn)
+        // Capacity adapter over discovery extras: missing provider/model or
+        // unreported slots (`undefined`) stay unannotated (fail-closed).
+        registrations.cleanupSlots = await wireSlots(
+          ctx,
+          {
+            capacityFor: (providerID, modelID) => manager.stateFor(providerID)?.extra[modelID]?.slots,
+          },
+          warn,
+        )
       }
-      toolRegistration = await wireTool(ctx, deps)
-      commandRegistration = await wireCommands(ctx, deps)
+      if (config.prefillProgress) {
+        registrations.cleanupPrefill = await wirePrefill(ctx, {
+          manager,
+          significantTokens: config.prefillSignificantTokens,
+          log: warn,
+        })
+      }
+      registrations.toolRegistration = await wireTool(ctx, deps)
+      registrations.commandRegistration = await wireCommands(ctx, deps)
+
+      // Provider transform registers empty; first passes propagate via
+      // `onChange` as they settle, so setup never waits on a dead server.
+      registrations.providerRegistration = await ctx.provider.transform((editor) => {
+        for (const state of manager.state()) applyState(editor, state)
+      })
 
       manager.start(config.pollIntervalMs)
 
       return async () => {
         manager.stop()
-        await teardownRegistrations({
-          cleanupLifecycle: cleanup,
-          cleanupSlots,
-          providerRegistration,
-          toolRegistration,
-          commandRegistration,
-        })
+        await teardownRegistrations(registrations)
       }
     } catch (err) {
       // Wiring failed partway: tear down everything registered, then surface the error.
       manager.stop()
-      await teardownRegistrations({
-        cleanupLifecycle,
-        cleanupSlots,
-        providerRegistration,
-        toolRegistration,
-        commandRegistration,
-      })
+      await teardownRegistrations(registrations)
       throw err
     }
   },

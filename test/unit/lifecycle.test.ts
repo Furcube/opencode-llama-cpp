@@ -6,19 +6,22 @@ import {
   modelRefFromRequest,
   wireLifecycle,
   LOAD_FAILURE_COOLDOWN_MS,
-  type SetupContext,
 } from "../../src/lifecycle"
 import { DiscoveryManager } from "../../src/discovery"
 import {
   SWAP_MODELS,
   SWAP_PROPS,
   SWAP_RUNNING,
+  createRecordingSessionHook,
+  eventMatchesTypes,
   routeFetch,
   routerServer,
   slowLoadRouter,
   configFor,
+  fastLoadConfig,
   makeDeps,
 } from "./fixtures"
+import type { SetupContext } from "../../src/host"
 import type { PluginConfig } from "../../src/types"
 
 afterEach(() => {
@@ -31,6 +34,18 @@ async function managerFor(config: PluginConfig): Promise<DiscoveryManager> {
   return manager
 }
 
+/** Deps whose behavior pre-check reports `"unloaded"` but whose `load()` then returns a `skipped` outcome — the race between the pre-checks and the load call. */
+function loadSkippedDeps(reason: string | undefined) {
+  const behavior = {
+    mode: "router",
+    supportsLoad: true,
+    status: async () => "unloaded" as const,
+    load: async () => ({ outcome: "skipped" as const, reason }),
+  }
+  const manager = { behaviorFor: () => behavior } as unknown as DiscoveryManager
+  return makeDeps(manager, configFor())
+}
+
 describe("modelRef extraction", () => {
   it("reads model refs from session.model.selected events", () => {
     expect(
@@ -39,7 +54,6 @@ describe("modelRef extraction", () => {
       providerID: "llama-cpp-test",
       id: "m",
     })
-    // Tolerates a flat event shape too.
     expect(modelRefFromEvent({ model: { providerID: "p", id: "i" } })).toEqual({ providerID: "p", id: "i" })
   })
 
@@ -79,8 +93,7 @@ describe("ensureLoaded", () => {
     expect(result.loaded).toBe(false)
     expect(result.error).toBe("behavior lookup exploded")
     expect(result.skipped).toBeUndefined()
-    // The failure is recorded for the cooldown, like any other load failure.
-    expect(deps.loadFailures.get("llama-cpp-test/router-model-8b")?.error).toBe("behavior lookup exploded")
+    expect(deps.coordinator.loadFailures.get("llama-cpp-test/router-model-8b")?.error).toBe("behavior lookup exploded")
   })
 
   it("skips unmanaged providers", async () => {
@@ -93,7 +106,6 @@ describe("ensureLoaded", () => {
   })
 
   it("skips modes without load support", async () => {
-    // generic mode (no /props) has supportsLoad = false
     const { fetch } = routeFetch((url) => {
       if (url.endsWith("/health")) return { body: { status: "ok" } }
       if (url.endsWith("/v1/models")) return { body: { object: "list", data: [{ id: "foreign", object: "model" }] } }
@@ -141,8 +153,7 @@ describe("ensureLoaded", () => {
   })
 
   it("pauses automatic retries after a load failure (cooldown)", async () => {
-    // Issue 2: without a cooldown, every message to a broken server would
-    // stall for the full load timeout.
+    // Without a cooldown, every message to a broken server would stall for the full load timeout.
     const { calls } = routerServer({ loaded: false, postLoad: false })
     const config = configFor()
     const manager = await managerFor(config)
@@ -152,14 +163,12 @@ describe("ensureLoaded", () => {
     expect(first.loaded).toBe(false)
     expect(first.error).toContain("Model loading failed")
 
-    // The second automatic call hits the cooldown: no new load POST.
     const second = await ensureLoaded(deps, "llama-cpp-test", "router-model-8b")
     expect(second.cooledDown).toBe(true)
     expect(second.error).toBe(first.error)
     expect(calls.filter((c) => c.method === "POST" && c.url.endsWith("/models/load"))).toHaveLength(1)
 
-    // An expired cooldown retries.
-    const entry = deps.loadFailures.get("llama-cpp-test/router-model-8b")
+    const entry = deps.coordinator.loadFailures.get("llama-cpp-test/router-model-8b")
     expect(entry).toBeDefined()
     if (entry) entry.at = Date.now() - LOAD_FAILURE_COOLDOWN_MS - 1
     const third = await ensureLoaded(deps, "llama-cpp-test", "router-model-8b")
@@ -168,15 +177,16 @@ describe("ensureLoaded", () => {
   })
 
   it("waits for an in-flight load instead of returning the cooldown failure", async () => {
-    // A failed load arms the cooldown; an explicit load started afterwards
-    // (in-flight) must be awaited by automatic callers, not cut off by the
-    // stale failure.
+    // An in-flight explicit load must be awaited, not cut off by a stale cooldown failure.
     routerServer()
     const config = configFor()
     const manager = await managerFor(config)
     const deps = makeDeps(manager, config)
-    deps.loadFailures.set("llama-cpp-test/router-model-8b", { at: Date.now(), error: "Model loading failed" })
-    deps.inflight.set("llama-cpp-test/router-model-8b", Promise.resolve({ loaded: true }))
+    deps.coordinator.loadFailures.set("llama-cpp-test/router-model-8b", {
+      at: Date.now(),
+      error: "Model loading failed",
+    })
+    deps.coordinator.inflight.set("llama-cpp-test/router-model-8b", Promise.resolve({ loaded: true }))
     const result = await ensureLoaded(deps, "llama-cpp-test", "router-model-8b")
     expect(result).toEqual({ loaded: true })
   })
@@ -193,11 +203,10 @@ describe("ensureLoaded", () => {
     expect(retry.loaded).toBe(false)
     expect(calls.filter((c) => c.method === "POST" && c.url.endsWith("/models/load"))).toHaveLength(2)
 
-    // A success clears the failure memory.
     routerServer({ loaded: false })
     const success = await ensureLoaded(deps, "llama-cpp-test", "router-model-8b", undefined, { retry: true })
     expect(success.loaded).toBe(true)
-    expect(deps.loadFailures.has("llama-cpp-test/router-model-8b")).toBe(false)
+    expect(deps.coordinator.loadFailures.has("llama-cpp-test/router-model-8b")).toBe(false)
   })
 
   it("deduplicates concurrent loads of the same model", async () => {
@@ -214,7 +223,7 @@ describe("ensureLoaded", () => {
     expect(calls.filter((c) => c.method === "POST" && c.url.endsWith("/models/load"))).toHaveLength(1)
   })
 
-  it("does not report success for llama-swap peer models it never loaded (B2)", async () => {
+  it("does not report success for llama-swap peer models it never loaded", async () => {
     const { fetch } = routeFetch((url) => {
       if (url.endsWith("/health")) return { body: { status: "ok" } }
       if (url.endsWith("/props")) return { body: SWAP_PROPS }
@@ -232,26 +241,42 @@ describe("ensureLoaded", () => {
     expect(result.skipped).toContain("unmanaged")
     expect(result.error).toBeUndefined()
 
-    // A local (non-peer) swap model still loads normally.
     const local = await ensureLoaded(deps, "llama-cpp-test", "swap-local-8b")
     expect(local.loaded).toBe(true)
   })
 
+  it("maps a peer skipped load outcome to the unmanaged wording", async () => {
+    const result = await ensureLoaded(loadSkippedDeps("peer"), "llama-cpp-test", "router-model-8b")
+    expect(result).toEqual({
+      loaded: false,
+      skipped: "it is an unmanaged model (llama-swap peer) — the plugin does not load it",
+    })
+  })
+
+  it("maps an unsupported skipped load outcome to the mode wording", async () => {
+    const result = await ensureLoaded(loadSkippedDeps("unsupported"), "llama-cpp-test", "router-model-8b")
+    expect(result).toEqual({ loaded: false, skipped: "server mode router does not support loading" })
+  })
+
+  it("maps other skipped load outcomes to a generic load-skipped message", async () => {
+    expect(await ensureLoaded(loadSkippedDeps("custom"), "llama-cpp-test", "router-model-8b")).toEqual({
+      loaded: false,
+      skipped: "load skipped: custom",
+    })
+    expect(await ensureLoaded(loadSkippedDeps(undefined), "llama-cpp-test", "router-model-8b")).toEqual({
+      loaded: false,
+      skipped: "load skipped",
+    })
+  })
+
   it("one waiter's cancellation does not poison the shared load", async () => {
-    // Regression: the first caller's signal used to be baked into the shared
-    // run — an interrupted tool call made every other waiter (e.g. the
-    // pre-request hook) fail with "cancelled".
+    // Regression: a caller's signal must not be baked into the shared run.
     const { calls } = slowLoadRouter({ slowPolls: 40 })
-    const config = configFor({ loadPollTimeoutMs: 30_000 })
-    // Direct field set: the config layer clamps loadPollIntervalMs to a sane
-    // minimum (M6); these tests need a fast interval to keep the slow-load
-    // simulations short.
-    config.loadPollIntervalMs = 5
+    const config = fastLoadConfig({ loadPollTimeoutMs: 30_000 })
     const manager = await managerFor(config)
     const deps = makeDeps(manager, config)
 
-    // Caller A (e.g. the tool) interrupts mid-load; caller B (e.g. the
-    // pre-request hook) waits without a signal on the same shared run.
+    // Caller A interrupts mid-load; caller B waits on the same shared run.
     const controller = new AbortController()
     const a = ensureLoaded(deps, "llama-cpp-test", "router-model-8b", controller.signal)
     const b = ensureLoaded(deps, "llama-cpp-test", "router-model-8b")
@@ -261,18 +286,14 @@ describe("ensureLoaded", () => {
     const resultB = await b
     expect(resultA.loaded).toBe(false)
     expect(resultA.error).toContain("cancelled")
-    // M4: the wait was cut short WHILE the load ran — it continues for B.
     expect(resultA.cancelled).toBe(true)
     expect(resultA.started).toBe(true)
-    // The shared load runs to completion for the other waiter.
     expect(resultB.loaded).toBe(true)
-    // Both waiters shared exactly one load POST.
     expect(calls.filter((c) => c.method === "POST" && c.url.endsWith("/models/load"))).toHaveLength(1)
   })
 
-  it("distinguishes pre-start cancellation from a mid-wait abort (M4)", async () => {
-    // An already-aborted signal starts NOTHING — the result must say so
-    // (started: false), unlike a wait cut short mid-load (started: true).
+  it("distinguishes pre-start cancellation from a mid-wait abort", async () => {
+    // An already-aborted signal starts nothing (started: false), unlike a wait cut short mid-load.
     const { calls } = routerServer()
     const config = configFor()
     const manager = await managerFor(config)
@@ -291,7 +312,7 @@ describe("ensureLoaded", () => {
     const config = configFor()
     const manager = await managerFor(config)
     const deps = makeDeps(manager, config)
-    deps.inflight.set("llama-cpp-test/router-model-8b", new Promise<never>(() => {}))
+    deps.coordinator.inflight.set("llama-cpp-test/router-model-8b", new Promise<never>(() => {}))
     const controller = new AbortController()
     controller.abort()
     const result = await ensureLoaded(deps, "llama-cpp-test", "router-model-8b", controller.signal)
@@ -334,6 +355,11 @@ function mockHost(opts: { crashAfter?: number } = {}): MockHost {
     aborted: false,
     ctx: undefined as unknown as SetupContext,
   }
+  const sessionHook = createRecordingSessionHook({
+    onDispose: () => {
+      host.disposed = true
+    },
+  })
   host.ctx = {
     event: {
       subscribe: (options?: { signal?: AbortSignal; types?: string[] }) => ({
@@ -342,8 +368,8 @@ function mockHost(opts: { crashAfter?: number } = {}): MockHost {
           return {
             next: async () => {
               // Crash simulation: after `crashAfter` events the iterator
-              // throws — the wiring must log the listener's death (coverage
-              // gap: the selection-loop catch path).
+              // throws — the wiring must log the listener's death via the
+              // selection-loop catch path.
               if (opts.crashAfter !== undefined && index >= opts.crashAfter) {
                 throw new Error("iterator exploded")
               }
@@ -352,7 +378,7 @@ function mockHost(opts: { crashAfter?: number } = {}): MockHost {
                   const event = events[index++]
                   if (event === undefined) continue
                   // Host filtering: only subscribed types are delivered.
-                  if (options?.types && !options.types.includes(event.type)) continue
+                  if (!eventMatchesTypes(event, options?.types)) continue
                   return { done: false as const, value: event }
                 }
                 if (options?.signal?.aborted) return { done: true as const, value: undefined }
@@ -364,14 +390,10 @@ function mockHost(opts: { crashAfter?: number } = {}): MockHost {
       }),
     },
     session: {
-      hook: (_name: string, callback: (event: unknown) => Promise<void>) => {
-        host.requestHook = callback
-        return Promise.resolve({
-          dispose: () => {
-            host.disposed = true
-            return Promise.resolve()
-          },
-        })
+      // Recording hook fake (shared); mirror the model.request callback.
+      hook: (name: string, callback: (event: unknown) => Promise<void>) => {
+        if (name === "model.request") host.requestHook = callback
+        return sessionHook.hook(name, callback)
       },
     },
   } as unknown as SetupContext
@@ -416,15 +438,11 @@ describe("wireLifecycle", () => {
   })
 
   it("processes selection events without waiting for a slow load", async () => {
-    // R-5: the selection loop must not await loads inline — a slow load would
+    // The selection loop must not await loads inline — a slow load would
     // otherwise queue every subsequent selection event behind it.
     const SLOW_POLLS = 40
     const { getPolls } = slowLoadRouter({ slowPolls: SLOW_POLLS })
-    const config = configFor({ loadPollTimeoutMs: 30_000 })
-    // Direct field set: the config layer clamps loadPollIntervalMs to a sane
-    // minimum (M6); these tests need a fast interval to keep the slow-load
-    // simulations short.
-    config.loadPollIntervalMs = 5
+    const config = fastLoadConfig({ loadPollTimeoutMs: 30_000 })
     const manager = await managerFor(config)
     const deps = makeDeps(manager, config)
 
@@ -475,7 +493,6 @@ describe("wireLifecycle", () => {
     await host.requestHook!({ model: { providerID: "llama-cpp-test", id: "router-model-8b" } })
     expect(state.loaded).toBe(true)
 
-    // Unmanaged providers pass through without loading.
     await host.requestHook!({ model: { providerID: "openai", id: "gpt" } })
   })
   it("does not call ensureLoaded when the hook fires after cleanup starts", async () => {
@@ -527,8 +544,7 @@ describe("wireLifecycle", () => {
   })
 
   it("logs pre-request load failures once; cooldown repeats stay quiet", async () => {
-    // Coverage gap: the hook's failure-log line (first failure) + the
-    // cooldown suppression on repeats.
+    // First failure logs; cooldown repeats stay quiet.
     const { state } = routerServer({ loaded: false, postLoad: false })
     const config = configFor()
     const manager = await managerFor(config)
@@ -541,7 +557,6 @@ describe("wireLifecycle", () => {
     expect(state.loaded).toBe(false)
     expect(logs.filter((m) => m.includes("pre-request load failed"))).toHaveLength(1)
 
-    // Within the cooldown window the repeat is quiet (no second log).
     await host.requestHook!({ model: { providerID: "llama-cpp-test", id: "router-model-8b" } })
     expect(logs.filter((m) => m.includes("pre-request load failed"))).toHaveLength(1)
   })
@@ -575,7 +590,7 @@ describe("wireLifecycle", () => {
   })
 
   it("logs and stops the selection listener when the event iterator crashes", async () => {
-    // Coverage gap: the selection-loop catch — a crashing event iterator
+    // The selection-loop catch — a crashing event iterator
     // must be reported (not silently swallowed) and must not have started
     // any load.
     const { state, calls } = routerServer()

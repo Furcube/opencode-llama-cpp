@@ -6,6 +6,12 @@ export async function teardownAll(
   // Defer each step so a synchronous throw becomes a rejection, not a skip.
   const results = await Promise.allSettled(steps.map((step) => Promise.resolve().then(step)))
   for (const result of results) {
-    if (result.status === "rejected") onError?.(result.reason)
+    if (result.status === "rejected") {
+      try {
+        onError?.(result.reason)
+      } catch {
+        // A throwing reporter must not surface or skip the remaining reports.
+      }
+    }
   }
 }

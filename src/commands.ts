@@ -1,12 +1,14 @@
 import { LlamaDiag } from "../rpc.ts"
 import { errorMessage } from "./api/client.ts"
 import { buildDiagnosticsReport } from "./diagnostics.ts"
-import type { LifecycleDeps, SetupContext } from "./lifecycle.ts"
+import type { SetupContext } from "./host.ts"
+import type { CommandDeps } from "./lifecycle.ts"
 import { teardownAll } from "./utils/teardown.ts"
+import { disposeQuietly } from "./utils/wiring.ts"
 
 /**
  * `llama-refresh`: full discovery pass (reload only on change).
- * `llama-diag`: poll first, then emit a provenance report over RPC — never into model context.
+ * `llama-diag`: report the current discovery state as-is, without polling — never into model context.
  */
 
 /** Disposes both the command transform and the diagnostics RPC registration. */
@@ -15,7 +17,7 @@ export interface CommandRegistration {
 }
 
 /** Register the commands; returns a handle disposing both registrations. */
-export async function wireCommands(ctx: SetupContext, deps: LifecycleDeps): Promise<CommandRegistration> {
+export async function wireCommands(ctx: SetupContext, deps: CommandDeps): Promise<CommandRegistration> {
   const rpc = await ctx.rpc.register(LlamaDiag, {})
   deps.log("llama-diag RPC registered")
   let transform: Awaited<ReturnType<SetupContext["command"]["transform"]>>
@@ -32,9 +34,8 @@ export async function wireCommands(ctx: SetupContext, deps: LifecycleDeps): Prom
         name: "llama-diag",
         description: "Show llama.cpp server status and per-model detection provenance",
         execute: async () => {
-          // Poll first (waits out an in-flight pass); diag never probes itself.
-          await deps.manager.poll()
-          const text = buildDiagnosticsReport(deps.manager)
+          // Report current state as-is: no refresh, no waiting (use /llama-refresh first for fresh data).
+          const text = buildDiagnosticsReport(deps.manager.state())
           deps.log(`llama-diag: emitting ${text.length} bytes of diagnostics`)
           try {
             await rpc.events.emit("diag", { text, at: Date.now() }).then(
@@ -49,7 +50,7 @@ export async function wireCommands(ctx: SetupContext, deps: LifecycleDeps): Prom
       })
     })
   } catch (err) {
-    await rpc.dispose().catch(() => {})
+    await disposeQuietly(rpc)
     throw err
   }
   return {

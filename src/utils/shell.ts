@@ -1,12 +1,6 @@
 import { execSync } from "node:child_process"
 
-/**
- * Secret values: `!command`, `$VAR`, `${VAR}`, `$$`/`$!` escapes (pi parity).
- * Only WHOLE-value references resolve. Only non-`$`-prefixed values pass
- * through literally — a leading-`$` partial such as `$VAR-suffix` (or any
- * other non-whole-value `$` form) returns `undefined`. Unresolvable
- * (missing/empty env, failed/empty command) → `undefined`.
- */
+/** Secret values: `!command`, `$VAR`, `${VAR}`, `$$`/`$!` escapes. Only whole-value references resolve; other leading-`$` forms and unresolvable values return `undefined`. */
 export function resolveSecret(raw: string, env?: Record<string, string | undefined>): string | undefined {
   if (!raw) return undefined
 
@@ -17,7 +11,7 @@ export function resolveSecret(raw: string, env?: Record<string, string | undefin
   return resolveEnvRef(raw, env)
 }
 
-/** Trimmed stdout of a shell command, or `undefined` on failure/empty output. Synchronous (10 s cap, pi parity); N secrets can add 10N s to startup. */
+/** Trimmed stdout of a shell command, or `undefined` on failure/empty output. Synchronous, 10 s cap; N secrets can add 10N s to startup. */
 function resolveShellCommand(command: string): string | undefined {
   try {
     return (
@@ -37,6 +31,8 @@ function resolveEnvRef(key: string, env?: Record<string, string | undefined>): s
   const varName = match?.[1]
   if (!varName) return undefined
   // Injected map is authoritative (even `{}`); only an omitted map uses process.env.
-  const value = env === undefined ? process.env[varName] : env[varName]
-  return value !== undefined && value.trim().length > 0 ? value.trim() : undefined
+  // Own-property + string check only: prototype members (`$__proto__`, `$constructor`)
+  // must resolve as unresolvable, not crash on a non-string `.trim()`.
+  const value = env === undefined ? process.env[varName] : Object.hasOwn(env, varName) ? env[varName] : undefined
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined
 }

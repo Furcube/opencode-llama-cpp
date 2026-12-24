@@ -13,7 +13,6 @@ describe("coerceServerPositiveInt", () => {
   })
 
   it("rejects values that truncate to zero (0 < v < 1)", () => {
-    // Coverage gap: the `truncated > 0` guard's false branch.
     expect(coerceServerPositiveInt(0.5)).toBeUndefined()
     expect(coerceServerPositiveInt(0.999)).toBeUndefined()
   })

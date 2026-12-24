@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { TOOL_NAME, wireTool } from "../../src/tool"
 import { DiscoveryManager } from "../../src/discovery"
 import { parseConfig } from "../../src/config"
-import type { LifecycleDeps, SetupContext } from "../../src/lifecycle"
+import type { PluginDeps } from "../../src/lifecycle"
+import type { SetupContext } from "../../src/host"
 import type { PluginConfig } from "../../src/types"
 import {
   TEST_BASE_URL,
@@ -15,6 +16,7 @@ import {
   routerServer,
   slowLoadRouter,
   configFor,
+  fastLoadConfig,
   makeDeps,
 } from "./fixtures"
 
@@ -23,7 +25,7 @@ afterEach(() => {
 })
 
 /** Capture the tool definition wireTool registers for the given deps. */
-async function captureTool(deps: LifecycleDeps) {
+async function captureTool(deps: PluginDeps) {
   let tool: {
     name: string
     description: string
@@ -41,6 +43,37 @@ async function captureTool(deps: LifecycleDeps) {
   } as unknown as SetupContext
   await wireTool(ctx, deps)
   return tool
+}
+
+/** Hand-built `DiscoveryManager` fake: `state()` returns `states`, `stateFor` finds by `providerID`, `behaviorFor` returns `behavior`. */
+function fakeManager(states: readonly unknown[], behavior: unknown) {
+  return {
+    state: () => states,
+    stateFor: (providerID: string) =>
+      states.find((state) => (state as { providerID?: unknown } | undefined)?.providerID === providerID),
+    behaviorFor: () => behavior,
+  }
+}
+
+/** Run an `unload` whose behavior resolves to a `skipped` outcome with the given reason; return the tool text. */
+async function unloadSkippedText(reason: string | undefined): Promise<string> {
+  vi.stubGlobal("fetch", routeFetch(() => undefined).fetch)
+  const state = {
+    providerID: "llama-cpp-test",
+    server: { url: TEST_BASE_URL },
+    mode: "router",
+    health: "ok",
+    models: [{ id: "m1", limit: { context: 1000, output: 100 }, capabilities: { tools: true, input: ["text"] } }],
+  }
+  const manager = fakeManager([state], {
+    mode: "router",
+    supportsUnload: true,
+    unload: async () => ({ outcome: "skipped" as const, reason }),
+  })
+  const deps = makeDeps(manager as unknown as DiscoveryManager, parseConfig({}, {}).config)
+  const tool = await captureTool(deps)
+  const result = await tool.execute({ action: "unload", model: "llama-cpp-test/m1" }, {})
+  return result.output.text
 }
 
 async function setupTool(configIn?: PluginConfig) {
@@ -104,7 +137,7 @@ describe("llama_models tool", () => {
     controller.abort()
     const result = await tool.execute({ action: "load", model: "router-model-8b" }, { signal: controller.signal })
     expect(result.output.text).toContain("was cancelled")
-    // M4: a PRE-START cancellation says nothing is running (the load was
+    // A PRE-START cancellation says nothing is running (the load was
     // never started — unlike a wait cut short mid-load).
     expect(result.output.text).toContain("before it started")
     expect(result.output.text).not.toContain("continues in the background")
@@ -112,21 +145,18 @@ describe("llama_models tool", () => {
     expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/models/load"))).toBe(false)
   })
 
-  it("reports a mid-wait cancellation as a continuing background load (M4)", async () => {
+  it("reports a mid-wait cancellation as a continuing background load", async () => {
     // Slow load: props answer 503 (loading) for 30 polls (~150 ms at 5 ms)
     // before the model becomes loaded; abort during the wait.
     slowLoadRouter({ slowPolls: 30 })
-    const config = configFor({ loadPollTimeoutMs: 30_000 })
-    // Direct field set: the config layer clamps loadPollIntervalMs to a sane
-    // minimum (M6); this test needs a fast interval for a short slow-load.
-    config.loadPollIntervalMs = 5
+    const config = fastLoadConfig({ loadPollTimeoutMs: 30_000 })
     const { tool } = await setupTool(config)
     const controller = new AbortController()
     const pending = tool.execute({ action: "load", model: "router-model-8b" }, { signal: controller.signal })
     await new Promise((resolve) => setTimeout(resolve, 50))
     controller.abort()
     const result = await pending
-    // M4: the wait ended, but the shared load keeps running for all waiters.
+    // The wait ended, but the shared load keeps running for all waiters.
     expect(result.output.text).toContain("continues in the background")
     expect(result.output.text).not.toContain("before it started")
   })
@@ -161,7 +191,6 @@ describe("llama_models tool", () => {
     ).config
     const { tool } = await setupTool(config)
     const result = await tool.execute({ action: "load", model: "shared-model" }, {})
-    // First in config order (alpha) wins — and the load POST went to alpha.
     expect(result.output.text).toContain("llama-cpp-alpha")
     expect(result.output.text).not.toContain("llama-cpp-beta")
     expect(
@@ -178,7 +207,7 @@ describe("llama_models tool", () => {
     expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/models/unload"))).toBe(true)
   })
 
-  it("reports already-unloaded models honestly (R-6)", async () => {
+  it("reports already-unloaded models honestly", async () => {
     routerServer({ loaded: false })
     const { tool } = await setupTool()
     const result = await tool.execute({ action: "unload", model: "router-model-8b" }, {})
@@ -186,7 +215,7 @@ describe("llama_models tool", () => {
     expect(result.output.text).not.toContain("was unloaded from")
   })
 
-  it("reports cancelled unloads as cancelled, not failed (M4)", async () => {
+  it("reports cancelled unloads as cancelled, not failed", async () => {
     routerServer({ loaded: true })
     const { tool } = await setupTool()
     const controller = new AbortController()
@@ -197,7 +226,7 @@ describe("llama_models tool", () => {
   })
 
   it("reports a loading model as still transitioning on unload", async () => {
-    // Coverage gap: the "still transitioning" unload message (the collapsed
+    // The "still transitioning" unload message (the collapsed
     // loading state — could be starting OR stopping).
     const { fetch } = routeFetch((url) => {
       if (url.endsWith("/health")) return { body: { status: "ok" } }
@@ -214,7 +243,6 @@ describe("llama_models tool", () => {
   })
 
   it("reports unload failures honestly", async () => {
-    // Coverage gap: the generic unload-failure message (not a cancellation).
     const { fetch } = routeFetch((url, method) => {
       if (method === "POST" && url.endsWith("/models/unload")) {
         return { status: 500, body: { error: { message: "boom" } } }
@@ -233,9 +261,7 @@ describe("llama_models tool", () => {
   })
 
   it("shows unknown when a status probe throws (tool resilience)", async () => {
-    // Coverage gap: the list's status-probe catch. Current status
-    // implementations never throw, but the tool must not let a future
-    // resolver change break the whole listing.
+    // A status-probe failure must not break the whole listing.
     vi.stubGlobal("fetch", routeFetch(() => undefined).fetch)
     const state = {
       providerID: "llama-cpp-test",
@@ -244,15 +270,12 @@ describe("llama_models tool", () => {
       health: "ok",
       models: [{ id: "m1", limit: { context: 1000, output: 100 }, capabilities: { tools: true, input: ["text"] } }],
     }
-    const manager = {
-      state: () => [state],
-      behaviorFor: () => ({
-        mode: "router",
-        status: async () => {
-          throw new Error("boom")
-        },
-      }),
-    }
+    const manager = fakeManager([state], {
+      mode: "router",
+      status: async () => {
+        throw new Error("boom")
+      },
+    })
     const deps = makeDeps(manager as unknown as DiscoveryManager, parseConfig({}, {}).config)
     const tool = await captureTool(deps)
     const result = await tool.execute({ action: "list" }, {})
@@ -261,7 +284,7 @@ describe("llama_models tool", () => {
   })
 
   it("reports load failures honestly", async () => {
-    // Coverage gap: the load-failure message (POST /models/load rejects).
+    // The load-failure message (POST /models/load rejects).
     routerServer({ loaded: false, postLoad: false })
     const { tool } = await setupTool()
     const result = await tool.execute({ action: "load", model: "router-model-8b" }, {})
@@ -270,7 +293,7 @@ describe("llama_models tool", () => {
   })
 
   it("reports skipped loads for modes without load support", async () => {
-    // Coverage gap: the `was not loaded: <skipped>` message (generic mode).
+    // The `was not loaded: <skipped>` message (generic mode).
     const { fetch } = routeFetch((url) => {
       if (url.endsWith("/health")) return { body: { status: "ok" } }
       if (url.endsWith("/v1/models")) return { body: { object: "list", data: [{ id: "foreign", object: "model" }] } }
@@ -287,9 +310,9 @@ describe("llama_models tool", () => {
     expect(result.output.text).toContain("does not support loading")
   })
 
-  it("unloads despite a throwing status pre-check", async () => {
-    // Coverage gap: the unload pre-check's catch (status throws -> "unknown",
-    // the unload still proceeds).
+  it("reports unloaded from the unload outcome without probing status", async () => {
+    // The tool maps the outcome; `unload()` owns the status pre-checks, so
+    // the tool itself must not probe `status` for unload.
     vi.stubGlobal("fetch", routeFetch(() => undefined).fetch)
     const state = {
       providerID: "llama-cpp-test",
@@ -298,23 +321,14 @@ describe("llama_models tool", () => {
       health: "ok",
       models: [{ id: "m1", limit: { context: 1000, output: 100 }, capabilities: { tools: true, input: ["text"] } }],
     }
-    let statusCalls = 0
-    const manager = {
-      state: () => [state],
-      stateFor: (id: string) => (id === "llama-cpp-test" ? state : undefined),
-      behaviorFor: () => ({
-        mode: "router",
-        supportsUnload: true,
-        // Pre-check throws (treated as "unknown", unload proceeds); the
-        // post-unload re-check sees the model gone.
-        status: async () => {
-          statusCalls++
-          if (statusCalls === 1) throw new Error("boom")
-          return "unloaded"
-        },
-        unload: async () => {},
-      }),
-    }
+    const manager = fakeManager([state], {
+      mode: "router",
+      supportsUnload: true,
+      status: async () => {
+        throw new Error("tool must not probe status for unload")
+      },
+      unload: async () => ({ outcome: "unloaded" as const }),
+    })
     const deps = makeDeps(manager as unknown as DiscoveryManager, parseConfig({}, {}).config)
     const tool = await captureTool(deps)
     const result = await tool.execute({ action: "unload", model: "llama-cpp-test/m1" }, {})
@@ -322,7 +336,6 @@ describe("llama_models tool", () => {
   })
 
   it("reports a failed-state model honestly on unload", async () => {
-    // Coverage gap: the "failed state" unload message.
     const { fetch } = routeFetch((url) => {
       if (url.endsWith("/health")) return { body: { status: "ok" } }
       if (url.endsWith("/props")) return { body: ROUTER_PROPS }
@@ -338,7 +351,6 @@ describe("llama_models tool", () => {
   })
 
   it("reports provider-qualified references to unknown models", async () => {
-    // Coverage gap: resolveTarget's managed-provider-but-unknown-model branch.
     routerServer()
     const { tool } = await setupTool()
     const result = await tool.execute({ action: "load", model: "llama-cpp-test/nonexistent" }, {})
@@ -346,19 +358,16 @@ describe("llama_models tool", () => {
   })
 
   it("lists the no-servers and empty-inventory cases", async () => {
-    // Coverage gaps: listModels' empty-state message and the empty-inventory
-    // line (a healthy server that serves no models still lists honestly).
+    // Empty-state and empty-inventory listings still report honestly.
     vi.stubGlobal("fetch", routeFetch(() => undefined).fetch)
 
-    // (1) No servers in the manager state.
-    const emptyManager = { state: () => [], behaviorFor: () => undefined }
+    const emptyManager = fakeManager([], undefined)
     const noServersTool = await captureTool(
       makeDeps(emptyManager as unknown as DiscoveryManager, parseConfig({}, {}).config),
     )
     const noServers = await noServersTool.execute({ action: "list" }, {})
     expect(noServers.output.text).toContain("No llama.cpp servers are configured")
 
-    // (2) A healthy server with an empty models list.
     const { fetch } = routeFetch((url) => {
       if (url.endsWith("/health")) return { body: { status: "ok" } }
       if (url.endsWith("/v1/models")) return { body: { object: "list", data: [] } }
@@ -375,9 +384,7 @@ describe("llama_models tool", () => {
   })
 
   it("addresses model ids containing slashes via the provider-qualified form", async () => {
-    // Review issue 1: the reference splits at the FIRST slash — provider ids
-    // never contain "/" — so slash-bearing model ids (HF-style, llama-swap
-    // keys) are addressable as "provider/org/model".
+    // The reference splits at the FIRST slash (provider ids never contain one), so slash-bearing model ids are addressable as "provider/org/model".
     const state = { loaded: false }
     const { fetch, calls } = routeFetch((url, method) => {
       if (method === "POST" && url.endsWith("/models/load")) {
@@ -407,8 +414,7 @@ describe("llama_models tool", () => {
     expect(loaded.output.text).toContain("is loaded")
     expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/models/load"))).toBe(true)
 
-    // A bare slash-bearing id is ambiguous by design: its first segment is
-    // treated as a provider id (documented in the tool description).
+    // A bare slash-bearing id treats its first segment as a provider id.
     const bare = await tool.execute({ action: "load", model: "org/slash-model-8b" }, {})
     expect(bare.output.text).toContain("was not found")
   })
@@ -437,7 +443,6 @@ describe("llama_models tool", () => {
     const result = await tool.execute({ action: "list" }, {})
     expect(result.output.text).toContain("health: unreachable")
     expect(result.output.text).toContain("status: unknown")
-    // No new live probes against the unhealthy server (they would only burn timeouts).
     expect(calls.filter((c) => c.url.includes("/props?model=")).length).toBe(propsCallsBefore)
   })
 
@@ -450,7 +455,7 @@ describe("llama_models tool", () => {
     expect(result.output.text).toContain("cancelled")
   })
 
-  it("passes the call signal to unload status probes", async () => {
+  it("passes the call signal to unload", async () => {
     vi.stubGlobal("fetch", routeFetch(() => undefined).fetch)
     const state = {
       providerID: "llama-cpp-test",
@@ -460,25 +465,23 @@ describe("llama_models tool", () => {
       models: [{ id: "m1", limit: { context: 1000, output: 100 }, capabilities: { tools: true, input: ["text"] } }],
     }
     const seenSignals: Array<AbortSignal | undefined> = []
-    const manager = {
-      state: () => [state],
-      stateFor: (id: string) => (id === "llama-cpp-test" ? state : undefined),
-      behaviorFor: () => ({
-        mode: "router",
-        supportsUnload: true,
-        status: async (_id: string, opts?: { signal?: AbortSignal }) => {
-          seenSignals.push(opts?.signal)
-          return seenSignals.length === 1 ? "loaded" : "unloaded"
-        },
-        unload: async () => {},
-      }),
-    }
+    const manager = fakeManager([state], {
+      mode: "router",
+      supportsUnload: true,
+      status: async () => {
+        throw new Error("tool must not probe status for unload")
+      },
+      unload: async (_id: string, signal?: AbortSignal) => {
+        seenSignals.push(signal)
+        return { outcome: "unloaded" as const }
+      },
+    })
     const deps = makeDeps(manager as unknown as DiscoveryManager, parseConfig({}, {}).config)
     const tool = await captureTool(deps)
     const controller = new AbortController()
     const result = await tool.execute({ action: "unload", model: "llama-cpp-test/m1" }, { signal: controller.signal })
     expect(result.output.text).toContain("was unloaded")
-    expect(seenSignals).toEqual([controller.signal, controller.signal])
+    expect(seenSignals).toEqual([controller.signal])
   })
 
   it("passes the call signal to list status probes and returns promptly on abort", async () => {
@@ -490,18 +493,15 @@ describe("llama_models tool", () => {
       health: "ok",
       models: [{ id: "m1", limit: { context: 1000, output: 100 }, capabilities: { tools: true, input: ["text"] } }],
     }
-    const manager = {
-      state: () => [state],
-      behaviorFor: () => ({
-        mode: "router",
-        // Hang until the probe's signal aborts, like a slow /props probe.
-        status: (_id: string, opts?: { signal?: AbortSignal }) =>
-          new Promise<never>((_resolve, reject) => {
-            if (opts?.signal?.aborted) reject(new Error("aborted"))
-            else opts?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true })
-          }),
-      }),
-    }
+    const manager = fakeManager([state], {
+      mode: "router",
+      // Hang until the probe's signal aborts, like a slow /props probe.
+      status: (_id: string, opts?: { signal?: AbortSignal }) =>
+        new Promise<never>((_resolve, reject) => {
+          if (opts?.signal?.aborted) reject(new Error("aborted"))
+          else opts?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true })
+        }),
+    })
     const deps = makeDeps(manager as unknown as DiscoveryManager, parseConfig({}, {}).config)
     const tool = await captureTool(deps)
     const controller = new AbortController()
@@ -515,7 +515,6 @@ describe("llama_models tool", () => {
   })
 
   it("rejects unload for modes without unload support", async () => {
-    // generic mode (no /props): supportsUnload = false
     const { fetch } = routeFetch((url) => {
       if (url.endsWith("/health")) return { body: { status: "ok" } }
       if (url.endsWith("/v1/models")) return { body: { object: "list", data: [{ id: "foreign", object: "model" }] } }
@@ -529,5 +528,23 @@ describe("llama_models tool", () => {
     const tool = await captureTool(deps)
     const result = await tool.execute({ action: "unload", model: "foreign" }, { signal: new AbortController().signal })
     expect(result.output.text).toContain("does not support unloading")
+  })
+
+  it("reports peer and unmanaged skipped unloads as already unmanaged", async () => {
+    expect(await unloadSkippedText("peer")).toBe("Model m1 was already unmanaged on llama-cpp-test; nothing to do.")
+    expect(await unloadSkippedText("unmanaged")).toBe(
+      "Model m1 was already unmanaged on llama-cpp-test; nothing to do.",
+    )
+  })
+
+  it("reports unsupported skipped unloads as a mode without unload support", async () => {
+    expect(await unloadSkippedText("unsupported")).toBe(
+      "Server mode 'router' (llama-cpp-test) does not support unloading models.",
+    )
+  })
+
+  it("reports other skipped unload reasons verbatim", async () => {
+    expect(await unloadSkippedText("weird")).toBe("Model m1 is weird on llama-cpp-test and was not unloaded.")
+    expect(await unloadSkippedText(undefined)).toBe("Model m1 is unknown on llama-cpp-test and was not unloaded.")
   })
 })
