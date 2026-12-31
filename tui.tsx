@@ -1,5 +1,5 @@
 /** @jsxImportSource @opentui/solid */
-import { createSignal, Show } from "solid-js"
+import { createSignal, For, Show } from "solid-js"
 import { CliRenderEvents, TextAttributes } from "@opentui/core"
 import { Plugin } from "@opencode/plugin/tui"
 import { LlamaDiag, LlamaPrefill, LlamaRetry } from "./rpc.ts"
@@ -12,6 +12,7 @@ const BAR_WIDTH = 12
 type PrefillState = {
   id: string
   sessionID: string
+  cause: string
   total: number
   cache: number
   processed: number
@@ -116,6 +117,7 @@ export default Plugin.define({
             | {
                 id?: unknown
                 sessionID?: unknown
+                cause?: unknown
                 total?: unknown
                 cache?: unknown
                 processed?: unknown
@@ -142,6 +144,7 @@ export default Plugin.define({
             streams.set(data.id, {
               id: data.id,
               sessionID: data.sessionID,
+              cause: typeof data.cause === "string" ? data.cause : "primary",
               total: data.total,
               cache: typeof data.cache === "number" ? data.cache : 0,
               processed: data.processed,
@@ -156,29 +159,50 @@ export default Plugin.define({
           console.error(`llama-prefill event failed: ${err instanceof Error ? err.message : String(err)}`)
         }
       })
-      // Lets a stale bar disappear without a new event.
-      timer = setInterval(() => setNow(Date.now()), STALE_TICK_MS)
+      // Lets a stale bar disappear without a new event, and drops entries
+      // whose stream never emitted `done` (cancelled) so state stays bounded.
+      timer = setInterval(() => {
+        const nowMs = Date.now()
+        setNow(nowMs)
+        const current = progress()
+        let changed = false
+        const next = new Map(current)
+        for (const [sessionID, streams] of next) {
+          const kept = new Map([...streams].filter(([, entry]) => nowMs - entry.at <= STALE_MS))
+          if (kept.size === streams.size) continue
+          changed = true
+          if (kept.size > 0) next.set(sessionID, kept)
+          else next.delete(sessionID)
+        }
+        if (changed) setProgress(next)
+      }, STALE_TICK_MS)
 
       unregisterSlot = context.ui.slot({
         append: "prompt.footer.status",
         render: (input) => {
-          const state = () => {
+          // One row per live stream, labelled by cause: the agent loop and a
+          // concurrent title/generate prefill on the same model each get a
+          // bar instead of the oldest one masking the rest. The footer has no
+          // fixed height, so a second row grows it by one line while both run.
+          // Primary first (stable sort keeps first-seen order within a cause).
+          const live = (): PrefillState[] => {
             const sessionID = input.sessionID
-            if (!sessionID) return undefined
-            // Oldest live stream first: insertion order is first-seen, so the
-            // bar stays on one stream until it finishes instead of flipping.
-            for (const current of progress().get(sessionID)?.values() ?? []) {
-              if (current.processed < current.total && now() - current.at <= STALE_MS) return current
-            }
-            return undefined
+            if (!sessionID) return []
+            return [...(progress().get(sessionID)?.values() ?? [])]
+              .filter((current) => current.processed < current.total && now() - current.at <= STALE_MS)
+              .toSorted((a, b) => (a.cause === "primary" ? 0 : 1) - (b.cause === "primary" ? 0 : 1))
           }
           return (
-            <Show when={state()}>
-              {(current: () => PrefillState) => (
-                <text fg={context.theme.text?.muted} wrapMode="none" flexShrink={0}>
-                  {prefillLine(current())}
-                </text>
-              )}
+            <Show when={live().length > 0}>
+              <box flexDirection="column">
+                <For each={live()}>
+                  {(current: PrefillState) => (
+                    <text fg={context.theme.text?.muted} wrapMode="none" flexShrink={0}>
+                      {prefillLine(current)}
+                    </text>
+                  )}
+                </For>
+              </box>
             </Show>
           )
         },
@@ -269,8 +293,25 @@ export default Plugin.define({
   },
 })
 
+/** Short label for a stream's request kind, so concurrent bars on one model stay distinguishable. */
+function causeLabel(cause: string): string {
+  switch (cause) {
+    case "primary":
+      return "main"
+    case "compaction":
+      return "compact"
+    case "title":
+      return "title"
+    case "generate":
+      return "generate"
+    default:
+      return cause
+  }
+}
+
 /** Counts only this call's work: tokens restored from the prompt cache are left out. */
-function prefillLine({ total, cache = 0, processed, timeMs }: PrefillState) {
+function prefillLine({ cause, total, cache = 0, processed, timeMs }: PrefillState) {
+  const label = causeLabel(cause)
   const work = total - cache
   const done = Math.max(0, processed - cache)
   const fraction = work > 0 ? Math.min(1, done / work) : 1
@@ -279,11 +320,11 @@ function prefillLine({ total, cache = 0, processed, timeMs }: PrefillState) {
   const percent = `${Math.round(fraction * 100)}%`.padStart(4)
   // Run average: llama.cpp reports in batches, so the rate between two reports spikes.
   const rate = timeMs && done > 0 ? (done * 1000) / timeMs : 0
-  if (rate <= 0) return `PP ${bar} ${percent}`
+  if (rate <= 0) return `PP ${label} ${bar} ${percent}`
   // GUI parity: no ETA once the remaining work is done; rates ≥1000 render compact ("1.2k").
   const remaining = total - processed
   const eta = remaining > 0 ? ` · ${duration(remaining / rate)}` : ""
-  return `PP ${bar} ${percent}${eta} · ${compactRate(Math.round(rate))} tok/s`
+  return `PP ${label} ${bar} ${percent}${eta} · ${compactRate(Math.round(rate))} tok/s`
 }
 
 /** Matches the GUI half's `fmt` (gui-experimental/init.js): ≥1000 renders as e.g. "1.2k". */

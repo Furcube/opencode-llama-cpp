@@ -1,3 +1,4 @@
+import type { SessionRequestKind } from "@opencode/plugin/promise/session"
 import { LlamaPrefill } from "../rpc.ts"
 import { isRecord } from "./api/endpoints.ts"
 import type { DiscoveryManager } from "./discovery.ts"
@@ -14,10 +15,11 @@ import { disposeQuietly, registerHookWithAbort } from "./utils/wiring.ts"
  * generation chunk or stream end, only when the gate passed.
  */
 
-/** Prefill payload forwarded to the UI halves; `done` marks the end of a shown prefill. `id` identifies one tapped stream: a session can have several live at once (host retry + a new prompt), and the UI keys on it so they never overwrite each other. */
+/** Prefill payload forwarded to the UI halves; `done` marks the end of a shown prefill. `id` identifies one tapped stream: a session can have several live at once (host retry + a new prompt), and the UI keys on it so they never overwrite each other. `cause` is the host request kind that produced the stream (`primary` agent-loop step, `title` side generation, `compaction`, `generate`), so concurrent streams can be labelled instead of merged. */
 export interface PrefillEventData {
   id: string
   sessionID: string
+  cause: SessionRequestKind
   total: number
   cache: number
   processed: number
@@ -87,6 +89,7 @@ export function isGenerationStart(value: unknown): boolean {
 export class PrefillTracker {
   private readonly id: string
   private readonly sessionID: string
+  private readonly cause: SessionRequestKind
   private readonly significantTokens: number
   private readonly now: () => number
   private readonly emit: (data: PrefillEventData) => void
@@ -100,12 +103,14 @@ export class PrefillTracker {
   constructor(options: {
     id: string
     sessionID: string
+    cause: SessionRequestKind
     significantTokens: number
     now?: () => number
     emit: (data: PrefillEventData) => void
   }) {
     this.id = options.id
     this.sessionID = options.sessionID
+    this.cause = options.cause
     this.significantTokens = options.significantTokens
     this.now = options.now ?? (() => Date.now())
     this.emit = options.emit
@@ -152,7 +157,7 @@ export class PrefillTracker {
     if (!this.tracking) return
     if (this.lastEmitAt !== undefined && now - this.lastEmitAt < EMIT_INTERVAL_MS) return
     this.lastEmitAt = now
-    this.emit({ id: this.id, sessionID: this.sessionID, ...progress, done: false, at: now })
+    this.emit({ id: this.id, sessionID: this.sessionID, cause: this.cause, ...progress, done: false, at: now })
   }
 
   private finish(): void {
@@ -162,7 +167,7 @@ export class PrefillTracker {
     const now = this.now()
     if (!this.tracking && this.timeGatePassed(now)) this.tracking = true
     if (!this.tracking || !this.last) return
-    this.emit({ id: this.id, sessionID: this.sessionID, ...this.last, done: true, at: now })
+    this.emit({ id: this.id, sessionID: this.sessionID, cause: this.cause, ...this.last, done: true, at: now })
   }
 }
 
@@ -254,8 +259,11 @@ export async function wirePrefill(ctx: SetupContext, deps: PrefillDeps): Promise
   try {
     const registration = await registerHookWithAbort(ctx, abort, "http.response", (event) => {
       if (abort.signal.aborted) return
-      // Title/generate are transient side calls; their prefills would flash a bar beside the agent loop.
-      if (event.kind === "title" || event.kind === "generate") return
+      // Every kind is tapped (title/generate included): concurrent side calls
+      // share the model with the agent loop, and `cause` lets the UI label
+      // each stream instead of hiding the stray one. All kinds stream over
+      // SSE (`generate` collects a stream too), so the content-type check
+      // below is the only filter for non-stream responses.
       if (!deps.manager.stateFor(event.model.providerID)) return
       const response = event.response
       if (response.status !== 200 || !response.body) return
@@ -263,7 +271,11 @@ export async function wirePrefill(ctx: SetupContext, deps: PrefillDeps): Promise
       const tracker = new PrefillTracker({
         id: `prefill-${generation}-${++streamSeq}`,
         sessionID: event.sessionID,
-        significantTokens: deps.significantTokens,
+        cause: event.kind,
+        // Title prompts are short by construction (first message only), so
+        // the configured token gate would suppress most title bars; bypass
+        // it for title streams (the 300 ms time gate still applies).
+        significantTokens: event.kind === "title" ? 0 : deps.significantTokens,
         emit: (data) => {
           try {
             void rpc.events.emit("prefill", { ...data }).catch(() => {})

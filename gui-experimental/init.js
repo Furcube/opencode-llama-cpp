@@ -9,6 +9,7 @@ const DIALOG_RADIUS = 12
  * @typedef {Object} PrefillEntry
  * @property {string} id
  * @property {string} sessionID
+ * @property {string} cause
  * @property {number} total
  * @property {number} cache
  * @property {number} processed
@@ -47,11 +48,28 @@ function extractPrefill(input) {
   return {
     id: data.id,
     sessionID: data.sessionID,
+    cause: typeof data.cause === "string" ? data.cause : "primary",
     total: data.total,
     cache: typeof data.cache === "number" ? data.cache : 0,
     processed: data.processed,
     timeMs: typeof data.timeMs === "number" ? data.timeMs : 0,
     done: data.done === true,
+  }
+}
+
+/** Short label for a stream's request kind (TUI parity), so concurrent bars on one model stay distinguishable. @param {string} cause */
+function causeLabel(cause) {
+  switch (cause) {
+    case "primary":
+      return "main"
+    case "compaction":
+      return "compact"
+    case "title":
+      return "title"
+    case "generate":
+      return "generate"
+    default:
+      return cause
   }
 }
 
@@ -141,7 +159,25 @@ module.exports = plugin.defineWindow((ctx) => {
       const prefill = Store.Memory("prefill", emptyPrefill)
       // Re-render tick: the stale guard must re-evaluate even when no events arrive (a cancelled stream never emits `done`).
       const tick = Store.Memory("prefill-tick", 0)
-      const tickTimer = setInterval(() => tick.Set(tick.Get() + 1), 5000)
+      // Drop entries whose stream never emitted `done` (cancelled) so state stays bounded.
+      const pruneStale = () => {
+        const nowMs = Date.now()
+        const current = prefill.Get()
+        let changed = false
+        const next = { ...current }
+        for (const [sessionID, streams] of Object.entries(next)) {
+          const kept = Object.fromEntries(Object.entries(streams).filter(([, entry]) => nowMs - entry.at <= 30_000))
+          if (Object.keys(kept).length === Object.keys(streams).length) continue
+          changed = true
+          if (Object.keys(kept).length > 0) next[sessionID] = kept
+          else delete next[sessionID]
+        }
+        if (changed) prefill.Set(next)
+      }
+      const tickTimer = setInterval(() => {
+        tick.Set(tick.Get() + 1)
+        pruneStale()
+      }, 5000)
       // Disposing fires as the half goes away (quit/reload/disable/window-close); the tick must not outlive it.
       ctx.Disposing.Connect(() => clearInterval(tickTimer))
 
@@ -165,29 +201,38 @@ module.exports = plugin.defineWindow((ctx) => {
         at: "composer.before",
         render: (_view, props) => {
           tick.Get() // dep-tracked read: Set bumps the version and re-renders, so the interval re-evaluates stale expiry without events.
-          // Oldest live stream first (insertion order is first-seen), so the
-          // bar stays on one stream until it finishes instead of flipping.
-          const state = props.sessionId
-            ? Object.values(prefill.Get()[props.sessionId] ?? {}).find(
-                (entry) => !entry.done && entry.processed < entry.total && Date.now() - entry.at <= 30_000,
-              )
-            : undefined
+          // One row per live stream, labelled by cause: the agent loop and a
+          // concurrent title/generate prefill on the same model each get a
+          // bar instead of the oldest one masking the rest. Primary first
+          // (stable sort keeps first-seen order within a cause).
+          const live = props.sessionId
+            ? Object.values(prefill.Get()[props.sessionId] ?? {})
+                .filter((entry) => !entry.done && entry.processed < entry.total && Date.now() - entry.at <= 30_000)
+                .toSorted((a, b) => (a.cause === "primary" ? 0 : 1) - (b.cause === "primary" ? 0 : 1))
+            : []
           // Stale guard (TUI parity): a cancelled stream never emits `done`, so expire entries instead of showing a phantom forever.
-          if (!state) return null
-          const work = Math.max(0, state.total - state.cache)
-          const doneTokens = Math.max(0, state.processed - state.cache)
-          const fraction = work > 0 ? Math.min(1, doneTokens / work) : 1
-          const rate = state.timeMs && doneTokens > 0 ? (doneTokens * 1000) / state.timeMs : 0
-          const parts = [`prefill ${Math.round(fraction * 100)}%`, `${fmt(state.processed)}/${fmt(state.total)} tokens`]
-          if (rate > 0) {
-            parts.push(`${fmt(Math.round(rate))} tok/s`)
-            const remaining = Math.max(0, state.total - state.processed)
-            if (remaining > 0) parts.push(etaText(remaining / rate))
+          if (live.length === 0) return null
+          const children = []
+          for (const state of live) {
+            const work = Math.max(0, state.total - state.cache)
+            const doneTokens = Math.max(0, state.processed - state.cache)
+            const fraction = work > 0 ? Math.min(1, doneTokens / work) : 1
+            const rate = state.timeMs && doneTokens > 0 ? (doneTokens * 1000) / state.timeMs : 0
+            const parts = [
+              `${causeLabel(state.cause)} prefill ${Math.round(fraction * 100)}%`,
+              `${fmt(state.processed)}/${fmt(state.total)} tokens`,
+            ]
+            if (rate > 0) {
+              parts.push(`${fmt(Math.round(rate))} tok/s`)
+              const remaining = Math.max(0, state.total - state.processed)
+              if (remaining > 0) parts.push(etaText(remaining / rate))
+            }
+            children.push(
+              ui.text(parts.join(" · "), { key: `llama-prefill-line-${state.id}`, w: "full" }),
+              ui.progressBar({ key: `llama-prefill-bar-${state.id}`, w: "full", value: fraction * 100, max: 100 }),
+            )
           }
-          return ui.col({ key: "llama-prefill", w: "full", gap: 4 }, [
-            ui.text(parts.join(" · "), { key: "llama-prefill-line", w: "full" }),
-            ui.progressBar({ key: "llama-prefill-bar", w: "full", value: fraction * 100, max: 100 }),
-          ])
+          return ui.col({ key: "llama-prefill", w: "full", gap: 4 }, children)
         },
       })
     } catch (err) {

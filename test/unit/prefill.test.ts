@@ -19,10 +19,17 @@ const pp = (total: number, cache: number, processed: number, timeMs: number) => 
   prompt_progress: { total, cache, processed, time_ms: timeMs },
 })
 
-function tracker(significantTokens: number, emitted: PrefillEventData[], clock: { now: number }, id = "t1") {
+function tracker(
+  significantTokens: number,
+  emitted: PrefillEventData[],
+  clock: { now: number },
+  id = "t1",
+  cause: PrefillEventData["cause"] = "primary",
+) {
   return new PrefillTracker({
     id,
     sessionID: "ses_1",
+    cause,
     significantTokens,
     now: () => clock.now,
     emit: (data) => emitted.push(data),
@@ -75,6 +82,15 @@ describe("PrefillTracker gate", () => {
     t.handleLine(line(pp(5000, 0, 100, 10)))
     expect(emitted).toHaveLength(1)
     expect(emitted[0]).toMatchObject({ sessionID: "ses_1", total: 5000, processed: 100, done: false, at: 1000 })
+  })
+
+  it("carries the stream's cause on progress and done emits", () => {
+    const emitted: PrefillEventData[] = []
+    const t = tracker(0, emitted, { now: 1000 }, "t-title", "title")
+    t.handleLine(line(pp(100, 0, 50, 10)))
+    t.handleEnd()
+    expect(emitted.map((e) => e.cause)).toEqual(["title", "title"])
+    expect(emitted.map((e) => e.done)).toEqual([false, true])
   })
 
   it("counts cache out of the threshold (follow-up starting mostly cached)", () => {
@@ -331,7 +347,13 @@ describe("wirePrefill", () => {
     // unique across hot reloads, so assert shape + sameness, not a literal.
     const firstId = (emitted[0]!.data as PrefillEventData).id
     expect(firstId).toMatch(/^prefill-[a-z0-9]+-1$/)
-    expect(emitted[0]!.data).toMatchObject({ id: firstId, sessionID: "ses_1", processed: 50, done: false })
+    expect(emitted[0]!.data).toMatchObject({
+      id: firstId,
+      sessionID: "ses_1",
+      cause: "primary",
+      processed: 50,
+      done: false,
+    })
     expect(emitted[1]!.data).toMatchObject({ id: firstId, done: true })
     await cleanup()
   })
@@ -352,20 +374,92 @@ describe("wirePrefill", () => {
     await cleanup()
   })
 
-  it("skips title/generate kinds, unmanaged providers, and non-SSE responses", async () => {
+  it("taps title/generate kinds with their cause, and skips unmanaged providers and non-SSE responses", async () => {
     const { ctx, hook, emitted } = mockHost()
     await wirePrefill(ctx, { manager, significantTokens: 0, log: () => {} })
     const handler = hook.hooks.get("http.response") as (event: unknown) => void
-    const body = line(pp(100, 0, 50, 10))
+    const body = line(pp(100, 0, 50, 10)) + line({ choices: [{ delta: { content: "hi" } }] })
     const title = responseEvent(body, { kind: "title" })
     handler(title)
+    await (title.response as Response).text()
+    const generate = responseEvent(body, { kind: "generate" })
+    handler(generate)
+    await (generate.response as Response).text()
     const other = responseEvent(body, { model: { providerID: "other", id: "m" } })
     handler(other)
     const json = responseEvent(body, {
       response: new Response(body, { status: 200, headers: { "content-type": "application/json" } }),
     })
     handler(json)
-    expect(emitted).toHaveLength(0)
-    expect(title.response).toBeInstanceOf(Response)
+    const causes = emitted.map((e) => (e.data as PrefillEventData).cause)
+    expect(causes).toContain("title")
+    expect(causes).toContain("generate")
+    expect(causes).not.toContain("primary")
+    expect(emitted).toHaveLength(4) // one progress + one done per tapped stream
+    const doneCauses = emitted
+      .filter((e) => (e.data as PrefillEventData).done)
+      .map((e) => (e.data as PrefillEventData).cause)
+    expect(doneCauses).toEqual(expect.arrayContaining(["title", "generate"]))
+    expect(json.response).toBeInstanceOf(Response)
+  })
+
+  it("bypasses the token gate for title streams but not for primary streams", async () => {
+    const { ctx, hook, emitted } = mockHost()
+    await wirePrefill(ctx, { manager, significantTokens: 1024, log: () => {} })
+    const handler = hook.hooks.get("http.response") as (event: unknown) => void
+    // 100 uncached tokens: below the 1024 threshold for primary, but title
+    // prompts are short by construction, so title streams track anyway.
+    const body = line(pp(100, 0, 50, 10)) + line({ choices: [{ delta: { content: "hi" } }] })
+    const primary = responseEvent(body)
+    handler(primary)
+    await (primary.response as Response).text()
+    const title = responseEvent(body, { kind: "title" })
+    handler(title)
+    await (title.response as Response).text()
+    expect(emitted.map((e) => (e.data as PrefillEventData).cause)).toEqual(["title", "title"])
+  })
+
+  it("keeps interleaved primary and title streams under distinct ids and causes", async () => {
+    const { ctx, hook, emitted } = mockHost()
+    await wirePrefill(ctx, { manager, significantTokens: 0, log: () => {} })
+    const handler = hook.hooks.get("http.response") as (event: unknown) => void
+    const body = line(pp(100, 0, 50, 10)) + line({ choices: [{ delta: { content: "hi" } }] })
+    const main = responseEvent(body)
+    const title = responseEvent(body, { kind: "title" })
+    const compact = responseEvent(body, { kind: "compaction" })
+    handler(main)
+    handler(title)
+    handler(compact)
+    await Promise.all([
+      (main.response as Response).text(),
+      (title.response as Response).text(),
+      (compact.response as Response).text(),
+    ])
+    const byId = new Map<string, PrefillEventData["cause"]>()
+    for (const e of emitted) {
+      const data = e.data as PrefillEventData
+      expect(byId.get(data.id) ?? data.cause).toBe(data.cause) // one cause per id, never mixed
+      byId.set(data.id, data.cause)
+    }
+    expect([...byId.values()].toSorted()).toEqual(["compaction", "primary", "title"])
+    expect(emitted).toHaveLength(6) // progress + done per stream
+  })
+
+  it("gives separate wirings (hot reload) distinct id generations", async () => {
+    const body = line(pp(100, 0, 50, 10)) + line({ choices: [{ delta: { content: "hi" } }] })
+    const first = mockHost()
+    await wirePrefill(first.ctx, { manager, significantTokens: 0, log: () => {} })
+    const firstEvent = responseEvent(body)
+    ;(first.hook.hooks.get("http.response") as (event: unknown) => void)(firstEvent)
+    await (firstEvent.response as Response).text()
+    const second = mockHost()
+    await wirePrefill(second.ctx, { manager, significantTokens: 0, log: () => {} })
+    const secondEvent = responseEvent(body)
+    ;(second.hook.hooks.get("http.response") as (event: unknown) => void)(secondEvent)
+    await (secondEvent.response as Response).text()
+    const firstId = (first.emitted[0]!.data as PrefillEventData).id
+    const secondId = (second.emitted[0]!.data as PrefillEventData).id
+    expect(firstId).not.toBe(secondId)
+    expect(firstId.split("-")[1]).not.toBe(secondId.split("-")[1])
   })
 })

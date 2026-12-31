@@ -15,6 +15,10 @@ export const LlamaPrefill = Rpc.define({
         properties: {
           id: { type: "string" },
           sessionID: { type: "string" },
+          // Host request kind. Deliberately not an enum: a future host may add
+          // kinds, and the UI halves tolerate unknown values — rejecting them
+          // here would silently drop that stream's bar.
+          cause: { type: "string" },
           total: { type: "number" },
           cache: { type: "number" },
           processed: { type: "number" },
@@ -22,7 +26,7 @@ export const LlamaPrefill = Rpc.define({
           done: { type: "boolean" },
           at: { type: "number" },
         },
-        required: ["id", "sessionID", "total", "cache", "processed", "timeMs", "done", "at"],
+        required: ["id", "sessionID", "cause", "total", "cache", "processed", "timeMs", "done", "at"],
       },
     },
   },
