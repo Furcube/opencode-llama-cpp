@@ -4,6 +4,7 @@ import type { ServerState } from "../../src/discovery"
 import {
   finishOnCancel,
   isGenerationStart,
+  MAX_SSE_BUFFER,
   parsePromptProgress,
   PrefillTracker,
   ssePrefillTransform,
@@ -18,8 +19,9 @@ const pp = (total: number, cache: number, processed: number, timeMs: number) => 
   prompt_progress: { total, cache, processed, time_ms: timeMs },
 })
 
-function tracker(significantTokens: number, emitted: PrefillEventData[], clock: { now: number }) {
+function tracker(significantTokens: number, emitted: PrefillEventData[], clock: { now: number }, id = "t1") {
   return new PrefillTracker({
+    id,
     sessionID: "ses_1",
     significantTokens,
     now: () => clock.now,
@@ -190,6 +192,24 @@ describe("ssePrefillTransform", () => {
     expect(emitted).toHaveLength(2)
     expect(emitted[1]!.done).toBe(true)
   })
+
+  it("drops an oversized newline-free remainder so later data lines still parse", async () => {
+    const emitted: PrefillEventData[] = []
+    const t = tracker(0, emitted, { now: 0 })
+    const garbage = "x".repeat(MAX_SSE_BUFFER + 1024)
+    const tail = `data: ${JSON.stringify(pp(100, 0, 50, 10))}\n`
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(garbage))
+        controller.enqueue(new TextEncoder().encode(tail))
+        controller.close()
+      },
+    })
+    const out = await new Response(source.pipeThrough(ssePrefillTransform(t))).text()
+    expect(out).toBe(garbage + tail) // bytes pass through unchanged
+    expect(emitted).toHaveLength(2) // the progress line parsed; done emitted at stream end
+    expect(emitted[1]!.done).toBe(true)
+  })
 })
 
 describe("finishOnCancel", () => {
@@ -307,8 +327,28 @@ describe("wirePrefill", () => {
     const out = await (event.response as Response).text()
     expect(out).toBe(body)
     expect(emitted.map((e) => e.name)).toEqual(["prefill", "prefill"])
-    expect(emitted[0]!.data).toMatchObject({ sessionID: "ses_1", processed: 50, done: false })
-    expect(emitted[1]!.data).toMatchObject({ done: true })
+    // One stream, one id for both emits; the generation segment keeps ids
+    // unique across hot reloads, so assert shape + sameness, not a literal.
+    const firstId = (emitted[0]!.data as PrefillEventData).id
+    expect(firstId).toMatch(/^prefill-[a-z0-9]+-1$/)
+    expect(emitted[0]!.data).toMatchObject({ id: firstId, sessionID: "ses_1", processed: 50, done: false })
+    expect(emitted[1]!.data).toMatchObject({ id: firstId, done: true })
+    await cleanup()
+  })
+
+  it("gives concurrent taps on one session distinct ids so the UI never mixes them", async () => {
+    const { ctx, hook, emitted } = mockHost()
+    const cleanup = await wirePrefill(ctx, { manager, significantTokens: 0, log: () => {} })
+    const handler = hook.hooks.get("http.response") as (event: unknown) => void
+    const body = line(pp(100, 0, 50, 10)) + line({ choices: [{ delta: { content: "hi" } }] })
+    const first = responseEvent(body)
+    const second = responseEvent(body)
+    handler(first)
+    handler(second)
+    await Promise.all([(first.response as Response).text(), (second.response as Response).text()])
+    const doneIds = emitted.filter((e) => (e.data as PrefillEventData).done).map((e) => (e.data as PrefillEventData).id)
+    expect(new Set(doneIds).size).toBe(2) // one `done` per stream, each under its own id
+    expect(new Set(emitted.map((e) => (e.data as PrefillEventData).id))).toEqual(new Set(doneIds))
     await cleanup()
   })
 

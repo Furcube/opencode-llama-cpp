@@ -5,7 +5,23 @@ const ui = require("@opencode/ui")
 // Host default radius for `large` dialogs (no theme radius exists); padding derives from it.
 const DIALOG_RADIUS = 12
 
-// `.text` first (event caller passes unwrapped `event.data`); `.data.text` is the `Dialog.Open` fallback.
+/**
+ * @typedef {Object} PrefillEntry
+ * @property {string} id
+ * @property {string} sessionID
+ * @property {number} total
+ * @property {number} cache
+ * @property {number} processed
+ * @property {number} timeMs
+ * @property {boolean} done
+ * @property {number} at
+ */
+
+/**
+ * `.text` first (event caller passes unwrapped `event.data`); `.data.text` is the `Dialog.Open` fallback.
+ * @param {any} input
+ * @returns {string | null}
+ */
 function extractText(input) {
   if (!input || typeof input !== "object") return null
   if (typeof input.text === "string") return input.text
@@ -13,13 +29,23 @@ function extractText(input) {
   return null
 }
 
-// Event payload first (unwrapped `event.data`), then the event itself.
+/**
+ * Event payload first (unwrapped `event.data`), then the event itself.
+ * @param {any} input
+ * @returns {Omit<PrefillEntry, "at"> | null}
+ */
 function extractPrefill(input) {
   if (!input || typeof input !== "object") return null
   const data = input.data && typeof input.data === "object" ? input.data : input
-  if (typeof data.sessionID !== "string" || typeof data.total !== "number" || typeof data.processed !== "number")
+  if (
+    typeof data.id !== "string" ||
+    typeof data.sessionID !== "string" ||
+    typeof data.total !== "number" ||
+    typeof data.processed !== "number"
+  )
     return null
   return {
+    id: data.id,
     sessionID: data.sessionID,
     total: data.total,
     cache: typeof data.cache === "number" ? data.cache : 0,
@@ -29,11 +55,13 @@ function extractPrefill(input) {
   }
 }
 
+/** @param {number} n */
 function fmt(n) {
   if (n >= 1000) return (n / 1000).toFixed(1) + "k"
   return String(n)
 }
 
+/** @param {number} sec */
 function etaText(sec) {
   if (sec < 1) return "gen now"
   if (sec < 60) return `gen in ~${Math.ceil(sec)}s`
@@ -101,47 +129,127 @@ module.exports = plugin.defineWindow((ctx) => {
   // `prefillProgress: false` disables all prefill logic here too,
   // matching the server half (no `return_progress`, no stream tap).
   if (ctx.options?.prefillProgress !== false) {
-    // Ephemeral per-session prefill state (never persisted, resets on app restart).
-    const prefill = Store.Memory("prefill", {})
-    // Re-render tick: the stale guard must re-evaluate even when no events arrive (a cancelled stream never emits `done`).
-    const tick = Store.Memory("prefill-tick", 0)
-    setInterval(() => tick.Set(tick.Get() + 1), 5000)
+    // A setup-time failure here (e.g. Store.Memory missing on an older host) must not error
+    // the whole half — the diag wiring above stays alive.
+    try {
+      // Ephemeral prefill state per session, keyed by the server's stream id
+      // inside it (never persisted, survives hot reloads, resets on app restart). A session can
+      // have several streams live at once (host retry + a new prompt); a
+      // single entry per session made the bar flip between them.
+      /** @type {Record<string, Record<string, PrefillEntry>>} */
+      const emptyPrefill = {}
+      const prefill = Store.Memory("prefill", emptyPrefill)
+      // Re-render tick: the stale guard must re-evaluate even when no events arrive (a cancelled stream never emits `done`).
+      const tick = Store.Memory("prefill-tick", 0)
+      const tickTimer = setInterval(() => tick.Set(tick.Get() + 1), 5000)
+      // Disposing fires as the half goes away (quit/reload/disable/window-close); the tick must not outlive it.
+      ctx.Disposing.Connect(() => clearInterval(tickTimer))
 
-    Server.OnEvent("rpc.opencode-plugin-llama-cpp.prefill").Connect((event) => {
-      const data = extractPrefill(event && event.data)
-      if (data == null) {
-        console.warn("[llama-prefill] prefill event without valid payload")
+      Server.OnEvent("rpc.opencode-plugin-llama-cpp.prefill").Connect((event) => {
+        const data = extractPrefill(event && event.data)
+        if (data == null) {
+          console.warn("[llama-prefill] prefill event without valid payload")
+          return
+        }
+        const next = { ...prefill.Get() }
+        const streams = { ...next[data.sessionID] }
+        if (data.done) delete streams[data.id]
+        else streams[data.id] = { ...data, at: Date.now() } // re-setting a key keeps first-seen order
+        if (Object.keys(streams).length > 0) next[data.sessionID] = streams
+        else delete next[data.sessionID]
+        prefill.Set(next)
+      })
+
+      ctx.AddSlot({
+        id: "prefill",
+        at: "composer.before",
+        render: (_view, props) => {
+          tick.Get() // dep-tracked read: Set bumps the version and re-renders, so the interval re-evaluates stale expiry without events.
+          // Oldest live stream first (insertion order is first-seen), so the
+          // bar stays on one stream until it finishes instead of flipping.
+          const state = props.sessionId
+            ? Object.values(prefill.Get()[props.sessionId] ?? {}).find(
+                (entry) => !entry.done && entry.processed < entry.total && Date.now() - entry.at <= 30_000,
+              )
+            : undefined
+          // Stale guard (TUI parity): a cancelled stream never emits `done`, so expire entries instead of showing a phantom forever.
+          if (!state) return null
+          const work = Math.max(0, state.total - state.cache)
+          const doneTokens = Math.max(0, state.processed - state.cache)
+          const fraction = work > 0 ? Math.min(1, doneTokens / work) : 1
+          const rate = state.timeMs && doneTokens > 0 ? (doneTokens * 1000) / state.timeMs : 0
+          const parts = [`prefill ${Math.round(fraction * 100)}%`, `${fmt(state.processed)}/${fmt(state.total)} tokens`]
+          if (rate > 0) {
+            parts.push(`${fmt(Math.round(rate))} tok/s`)
+            const remaining = Math.max(0, state.total - state.processed)
+            if (remaining > 0) parts.push(etaText(remaining / rate))
+          }
+          return ui.col({ key: "llama-prefill", w: "full", gap: 4 }, [
+            ui.text(parts.join(" · "), { key: "llama-prefill-line", w: "full" }),
+            ui.progressBar({ key: "llama-prefill-bar", w: "full", value: fraction * 100, max: 100 }),
+          ])
+        },
+      })
+    } catch (err) {
+      console.error(`[llama-prefill] GUI half init failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  // Retry visibility: the server half forwards host `retry` decisions for
+  // managed providers. One pending retry per session, shown until the
+  // backoff elapses or the execution ends. Independent of `prefillProgress`
+  // (retries are not prefill), with its own try/catch so a failure here takes
+  // nothing else down.
+  try {
+    /** @type {Record<string, { attempt: number, delayMs: number, error: string, at: number }>} */
+    const emptyRetry = {}
+    const retry = Store.Memory("retry", emptyRetry)
+    const retryTick = Store.Memory("retry-tick", 0)
+    const retryTimer = setInterval(() => retryTick.Set(retryTick.Get() + 1), 1000)
+    ctx.Disposing.Connect(() => clearInterval(retryTimer))
+    Server.OnEvent("rpc.opencode-plugin-llama-cpp.retry").Connect((event) => {
+      const data = event && event.data
+      if (
+        !data ||
+        typeof data.sessionID !== "string" ||
+        typeof data.attempt !== "number" ||
+        typeof data.delayMs !== "number" ||
+        typeof data.error !== "string"
+      ) {
+        console.warn("[llama-retry] retry event without valid payload")
         return
       }
-      const next = { ...prefill.Get() }
-      if (data.done) delete next[data.sessionID]
-      else next[data.sessionID] = { ...data, at: Date.now() }
-      prefill.Set(next)
+      const next = { ...retry.Get() }
+      if (data.retrying === true) {
+        next[data.sessionID] = { attempt: data.attempt, delayMs: data.delayMs, error: data.error, at: Date.now() }
+      } else {
+        delete next[data.sessionID]
+      }
+      retry.Set(next)
     })
-
     ctx.AddSlot({
-      id: "prefill",
+      id: "retry",
       at: "composer.before",
       render: (_view, props) => {
-        tick.Get() // subscribe to the re-render tick so the stale guard re-evaluates
-        const state = props.sessionId ? prefill.Get()[props.sessionId] : undefined
-        // Stale guard (TUI parity): a cancelled stream never emits `done`, so expire entries instead of showing a phantom forever.
-        if (!state || state.done || state.processed >= state.total || Date.now() - state.at > 30_000) return null
-        const work = Math.max(0, state.total - state.cache)
-        const doneTokens = Math.max(0, state.processed - state.cache)
-        const fraction = work > 0 ? Math.min(1, doneTokens / work) : 1
-        const rate = state.timeMs && doneTokens > 0 ? (doneTokens * 1000) / state.timeMs : 0
-        const parts = [`prefill ${Math.round(fraction * 100)}%`, `${fmt(state.processed)}/${fmt(state.total)} tokens`]
-        if (rate > 0) {
-          parts.push(`${fmt(Math.round(rate))} tok/s`)
-          const remaining = Math.max(0, state.total - state.processed)
-          if (remaining > 0) parts.push(etaText(remaining / rate))
-        }
-        return ui.col({ key: "llama-prefill", w: "full", gap: 4 }, [
-          ui.text(parts.join(" · "), { key: "llama-prefill-line", w: "full" }),
-          ui.progressBar({ key: "llama-prefill-bar", w: "full", value: fraction * 100, max: 100 }),
-        ])
+        retryTick.Get() // dep-tracked read: Set bumps the version and re-renders, so the interval re-evaluates the countdown.
+        const state = props.sessionId ? retry.Get()[props.sessionId] : undefined
+        if (!state) return null
+        const remaining = state.at + state.delayMs - Date.now()
+        // A zero-delay retry has no countdown to show; keep the line until the
+        // next decision or a terminal event clears it instead of vanishing.
+        if (state.delayMs > 0 && remaining <= 0) return null
+        return ui.text(
+          state.delayMs > 0
+            ? `retrying in ${Math.ceil(remaining / 1000)}s · attempt ${state.attempt} · ${state.error}`
+            : `retrying · attempt ${state.attempt} · ${state.error}`,
+          {
+            key: "llama-retry-line",
+            w: "full",
+          },
+        )
       },
     })
+  } catch (err) {
+    console.error(`[llama-retry] GUI half init failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 })

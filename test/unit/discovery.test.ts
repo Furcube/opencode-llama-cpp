@@ -767,6 +767,43 @@ describe("DiscoveryManager", () => {
     }
   })
 
+  it("re-arms a change coalesced after the notify loop exited but before the promise cleared", async () => {
+    // Coalescing-window regression: a caller reaching notifyChange() after the loop's
+    // final notifyQueued check but before run.finally clears notifyPromise would set the
+    // flag with no run left to consume it — and reloadPending stays false, so no retry
+    // recovers it. The finally re-arm delivers the late change.
+    const config = parseConfig({ servers: twoServers.slice(0, 1) }, {}).config
+    let calls = 0
+    let releaseFirst: (() => void) | undefined
+    let releaseSecond: (() => void) | undefined
+    const manager = new DiscoveryManager(config.servers, config, {
+      onChange: () => {
+        calls += 1
+        if (calls === 1)
+          return new Promise<void>((resolve) => {
+            releaseFirst = resolve
+          })
+        if (calls === 2)
+          return new Promise<void>((resolve) => {
+            releaseSecond = resolve
+          })
+        return Promise.resolve()
+      },
+    })
+    const priv = manager as unknown as { notifyChange(): Promise<void> }
+    void priv.notifyChange() // onChange #1 (gated)
+    releaseFirst?.() // queues the loop resumption
+    void priv.notifyChange() // coalesces while the loop is live → queues iteration 2
+    await new Promise((resolve) => setTimeout(resolve, 0)) // resumption runs → onChange #2 (gated)
+    releaseSecond?.() // queues the final resumption
+    queueMicrotask(() => {
+      void priv.notifyChange() // lands after the final check, before `finally` clears
+    })
+    await new Promise((resolve) => setTimeout(resolve, 0)) // settle + re-arm + onChange #3
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(calls).toBe(3) // the re-armed run delivered the late change
+  })
+
   it("coalesces concurrent poll() calls into one pass", async () => {
     const { calls } = stubServer(llamaRouter())
     const config = parseConfig({ servers: twoServers.slice(0, 1) }, {}).config

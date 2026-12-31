@@ -151,6 +151,12 @@ export class DiscoveryManager {
     this.notifyPromise = run
     void run.finally(() => {
       if (this.notifyPromise === run) this.notifyPromise = undefined
+      // A coalescer landing after the loop's final notifyQueued check (before the
+      // promise clears) would otherwise leave its change unconsumed: re-arm one run.
+      if (this.notifyQueued) {
+        this.notifyQueued = false
+        void this.notifyChange()
+      }
     })
     return run
   }

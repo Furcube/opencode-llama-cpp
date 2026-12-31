@@ -127,6 +127,30 @@ describe("runDist", () => {
     )
   })
 
+  it("rejects an exports target not covered by `files`", async () => {
+    quiet()
+    const root = await makeProject(
+      dirs,
+      { name: "pkg", files: ["src"], exports: { ".": "./src/index.ts", "./extra": "./extra.ts" } },
+      { "src/index.ts": "export {}", "extra.ts": "export {}" },
+    )
+    await expect(runDist({ root, outArg: path.join(root, "out.zip") })).rejects.toThrow(
+      "not covered by `files`: extra.ts",
+    )
+  })
+
+  it("rejects a missing exports target file even when `files` covers it", async () => {
+    quiet()
+    const root = await makeProject(
+      dirs,
+      { name: "pkg", files: ["src"], exports: { ".": "./src/index.ts" } },
+      { "src/other.ts": "export {}" },
+    )
+    await expect(runDist({ root, outArg: path.join(root, "out.zip") })).rejects.toThrow(
+      "missing exports target file: src/index.ts",
+    )
+  })
+
   it("packs required entries and excludes absent docs", async () => {
     quiet()
     const root = await makeProject(

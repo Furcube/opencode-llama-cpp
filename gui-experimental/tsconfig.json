@@ -1,0 +1,9 @@
+{
+  // Type-checks the GUI half against the host-shipped contract types
+  // (@opencode/plugin/gui-experimental — the same declarations the desktop
+  // reference plugins use). The contract d.ts declares every VM global the
+  // half touches (console, timers, require, module), so no @types/node here.
+  // Wired into `npm run typecheck`.
+  "extends": "@opencode/plugin/gui-experimental/tsconfig.json",
+  "include": ["./init.js"]
+}

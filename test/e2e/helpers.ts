@@ -1,10 +1,11 @@
 /**
  * E2E helpers — the only place in the test suite allowed to touch a real
  * server. Two modes, by `LLAMA_E2E_URL`: REAL runs against that server;
- * SANITY runs against an in-process mock (installed by setup.ts) and verifies
- * harness + pipeline wiring, not a real server. There is deliberately NO
- * dangerous-vs-safe URL detection: REAL always runs its full set, including
- * lifecycle load/unload/switch, against the configured URL.
+ * SANITY runs against an in-process mock (installed by setup.ts) and
+ * exercises the discovery + lifecycle pipeline with real plugin code, not a
+ * real server (plugin-entry wiring is unit-covered in test/unit/index.test.ts).
+ * There is deliberately NO dangerous-vs-safe URL detection: REAL always runs
+ * its full set, including lifecycle load/unload/switch, against the configured URL.
  */
 import { parseConfig } from "../../src/config"
 import { DiscoveryManager } from "../../src/discovery"

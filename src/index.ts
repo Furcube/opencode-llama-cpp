@@ -8,6 +8,7 @@ import type { PluginOptionsInput } from "./types.ts"
 import { wireTool, type ToolRegistration } from "./tool.ts"
 import { wireSlots } from "./slots.ts"
 import { wirePrefill } from "./prefill.ts"
+import { wireRetry } from "./retry.ts"
 import { teardownAll } from "./utils/teardown.ts"
 
 const PREFIX = "[opencode-llama-cpp]"
@@ -26,6 +27,7 @@ async function teardownRegistrations(registrations: {
   cleanupLifecycle: (() => Promise<void>) | undefined
   cleanupSlots: (() => Promise<void>) | undefined
   cleanupPrefill: (() => Promise<void>) | undefined
+  cleanupRetry: (() => Promise<void>) | undefined
   providerRegistration: ProviderRegistration | undefined
   toolRegistration: ToolRegistration | undefined
   commandRegistration: CommandRegistration | undefined
@@ -35,6 +37,7 @@ async function teardownRegistrations(registrations: {
       () => registrations.cleanupLifecycle?.() ?? Promise.resolve(),
       () => registrations.cleanupSlots?.() ?? Promise.resolve(),
       () => registrations.cleanupPrefill?.() ?? Promise.resolve(),
+      () => registrations.cleanupRetry?.() ?? Promise.resolve(),
       () => registrations.providerRegistration?.dispose() ?? Promise.resolve(),
       () => registrations.toolRegistration?.dispose() ?? Promise.resolve(),
       () => registrations.commandRegistration?.dispose() ?? Promise.resolve(),
@@ -72,6 +75,7 @@ export default Plugin.define({
       cleanupLifecycle: undefined,
       cleanupSlots: undefined,
       cleanupPrefill: undefined,
+      cleanupRetry: undefined,
       providerRegistration: undefined,
       toolRegistration: undefined,
       commandRegistration: undefined,
@@ -105,6 +109,7 @@ export default Plugin.define({
           log: warn,
         })
       }
+      registrations.cleanupRetry = await wireRetry(ctx, { manager, log: warn })
       registrations.toolRegistration = await wireTool(ctx, deps)
       registrations.commandRegistration = await wireCommands(ctx, deps)
 

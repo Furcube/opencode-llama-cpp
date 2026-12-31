@@ -6,6 +6,8 @@
  *
  * Usage (Node >= 22.18, built-in type stripping): `node scripts/verify-server.ts <url>`
  * (or `LLAMA_SERVER_URL=` / `OPENCODE_LLAMA_SERVERS=`; positional wins).
+ * Auth: `LLAMA_VERIFY_API_KEY` (literal key or $ENV/!command form — resolved like opencode.json);
+ * custom headers are not wired here.
  * Exits non-zero if any function errored.
  */
 import { parsePluginOptions } from "../src/config.ts"
@@ -105,8 +107,17 @@ const serverUrl = url.trim()
 
 console.log(`verify-server: ${serverUrl}`)
 
-// Empty env: env vars would outrank options.servers in parsePluginOptions.
-const { config, errors, warnings } = parsePluginOptions({ servers: [{ url: serverUrl }] }, {})
+// Real env minus the server-URL vars: those would outrank options.servers in
+// parsePluginOptions, but secret resolution ($VAR) needs the real environment
+// (an injected empty map is authoritative in resolveSecret, so {} drops $ENV refs).
+const env = { ...process.env }
+delete env.OPENCODE_LLAMA_SERVERS
+delete env.LLAMA_SERVER_URL
+const verifyApiKey = process.env.LLAMA_VERIFY_API_KEY?.trim() || undefined
+const { config, errors, warnings } = parsePluginOptions(
+  { servers: [{ url: serverUrl, ...(verifyApiKey ? { apiKey: verifyApiKey } : {}) }] },
+  env,
+)
 for (const warning of warnings) console.warn(`warn: ${warning}`)
 if (errors.length > 0) {
   console.error(`config errors: ${errors.join("; ")}`)
@@ -165,7 +176,10 @@ const MODALITIES = new Set(["text", "image", "video", "audio"])
 
 for (const def of state.models) {
   const modelID = def.id
-  const client = new LlamaApiClient(serverUrl, { timeoutMs: config.requestTimeoutMs })
+  const client = new LlamaApiClient(serverUrl, {
+    timeoutMs: config.requestTimeoutMs,
+    apiKey: config.servers[0]?.apiKey,
+  })
   const behavior = behaviorFor(mode, client, behaviorOptionsForServer)
   await run(`    ${modelID} · status`, async () => {
     const value = await behavior.status(modelID)
@@ -251,13 +265,25 @@ if (!first) {
     console.log(
       `  model: ${modelID} (mode=${behavior.mode}, load=${behavior.supportsLoad}, unload=${behavior.supportsUnload})`,
     )
+    let loadResult: Awaited<ReturnType<typeof ensureLoaded>> | undefined
     await run("ensureLoaded (load + poll)", async () => {
       const result = await ensureLoaded(deps, providerID, modelID, undefined, { retry: true })
+      loadResult = result
       if (result.loaded) return { status: "ok", detail: "loaded" }
       if (result.error) return { status: "error", detail: `load failed: ${result.error}` }
       return { status: "skip", detail: result.skipped ?? "not loaded" }
     })
-    await run("behavior.status (after load)", async () => ({ status: "ok", detail: await behavior.status(modelID) }))
+    await run("behavior.status (after load)", async () => {
+      // Only a claimed load needs confirming: skips (generic/peer modes with no
+      // load lifecycle) report `unmanaged` legitimately, not a failure.
+      if (!loadResult?.loaded)
+        return { status: "skip", detail: loadResult?.skipped ?? loadResult?.error ?? "ensureLoaded did not load" }
+      const status = await behavior.status(modelID)
+      // ensureLoaded claimed success — the server must agree the model is resident.
+      return status === "loaded" || status === "sleeping"
+        ? { status: "ok", detail: status }
+        : { status: "error", detail: `status after load: ${status} (expected loaded or sleeping)` }
+    })
     await run("behavior.unload", async () => {
       if (!behavior.supportsUnload) return { status: "skip", detail: `mode ${behavior.mode} does not support unload` }
       await behavior.unload(modelID)
@@ -306,8 +332,12 @@ if (!capturedTool) {
   const signal = new AbortController().signal
   await run("tool list", async () => {
     const result = await capturedTool?.execute({ action: "list" }, { signal })
-    const text = (result?.content ?? "").replace(/\s+/g, " ").slice(0, 200)
-    return { status: "ok", detail: text }
+    const content = result?.content ?? ""
+    const detail = content.replace(/\s+/g, " ").slice(0, 200)
+    // The list report names every managed provider (formatServerHeader: `providerID (url) — …`).
+    return content.includes(providerID)
+      ? { status: "ok", detail }
+      : { status: "error", detail: detail || "list output does not mention the provider" }
   })
   if (first) {
     const modelID = first.id

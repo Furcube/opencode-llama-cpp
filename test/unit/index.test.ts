@@ -221,7 +221,7 @@ describe("plugin setup wiring", () => {
 
     const cleanup = await plugin.setup(ctx)
 
-    expect(state.hookNames).toEqual(["model.request", "http.response"])
+    expect(state.hookNames).toEqual(["model.request", "http.response", "retry"])
     await cleanup?.()
   })
 
@@ -244,7 +244,7 @@ describe("plugin setup wiring", () => {
       prefillProgress: false,
     })
     const cleanupOff = await plugin.setup(off.ctx)
-    expect(off.state.hookNames).toEqual(["model.request"])
+    expect(off.state.hookNames).toEqual(["model.request", "retry"])
     await cleanupOff?.()
   })
 

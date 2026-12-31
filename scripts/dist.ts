@@ -7,13 +7,40 @@ import { zipSync, type Zippable } from "fflate"
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 
 // Entries: manifest `files` (as npm pack) + `package.json` + docs; all but docs are required.
+// `exports` targets are validated against `files` (covered and present) so a zip can never ship a broken entry point.
 interface Manifest {
   name?: string
   version?: string
   files?: string[]
+  exports?: Record<string, string | Record<string, unknown>>
 }
 
 const DOCS = ["README.md", "LICENSE.md"] as const
+
+/** Flatten an exports map to relative target paths (string values and nested condition objects alike). */
+function exportTargets(exports: Manifest["exports"]): string[] {
+  if (!exports) return []
+  const targets: string[] = []
+  const walk = (node: unknown): void => {
+    if (typeof node === "string") {
+      if (node.startsWith("./")) targets.push(node.slice(2))
+      return
+    }
+    if (node !== null && typeof node === "object") {
+      for (const value of Object.values(node as Record<string, unknown>)) walk(value)
+    }
+  }
+  walk(exports)
+  return [...new Set(targets)]
+}
+
+/** True when a `files` entry covers an export target: the exact file or a containing directory. */
+function coveredByFiles(target: string, files: readonly string[]): boolean {
+  return files.some((entry) => {
+    const normalized = entry.replace(/\/+$/, "")
+    return target === normalized || target.startsWith(`${normalized}/`)
+  })
+}
 
 export async function exists(target: string): Promise<boolean> {
   try {
@@ -83,6 +110,16 @@ export async function runDist(options: DistOptions = {}): Promise<DistResult> {
     if (REQUIRED.has(entry) && !(await exists(path.join(rootDir, entry)))) missing.push(entry)
   }
   if (missing.length > 0) throw new Error(`missing required file(s): ${missing.join(", ")}`)
+
+  // Every `exports` target must survive packaging: covered by `files` and present on disk.
+  const exportList = exportTargets(manifest.exports)
+  const uncovered = exportList.filter((target) => !coveredByFiles(target, manifest.files ?? []))
+  if (uncovered.length > 0) {
+    throw new Error(`package.json \`exports\` target(s) not covered by \`files\`: ${uncovered.join(", ")}`)
+  }
+  for (const target of exportList) {
+    if (!(await exists(path.join(rootDir, target)))) throw new Error(`missing exports target file: ${target}`)
+  }
 
   const outPath = options.outArg
     ? path.resolve(options.outArg)

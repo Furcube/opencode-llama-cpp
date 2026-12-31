@@ -49,7 +49,7 @@ Add plugin in opencode.json:
 | llama-swap | `/props` `src: "llama-swap"`                 | load/unload local, peers unmanaged | `/running` + `/v1/models`       |
 | generic    | anything else                                | none (read-only)                   | unmanaged                       |
 
-`/health` is probed first, but a `404` there only means the endpoint is absent — discovery continues via `/v1/models` + `/props`, so a working server is never dropped for lacking a health route. Any other `/health` failure (including a `500`) short-circuits that pass; `401/403` marks the server unauthorized, timeouts and network failures mark it unreachable/timeout, and the last-known-good inventory is kept either way.
+`/health` is probed first, but a `404` (endpoint absent) or `503` (no model loaded — llama.cpp's idle answer) only means the endpoint can't answer yet — discovery continues via `/v1/models` + `/props`, so a working server is never dropped for a missing or idle health route. Any other `/health` failure (including a `500`) short-circuits that pass; `401/403` marks the server unauthorized, timeouts and network failures mark it unreachable/timeout, and the last-known-good inventory is kept either way.
 
 ## Configuration
 

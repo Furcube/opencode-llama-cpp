@@ -14,8 +14,9 @@ import { disposeQuietly, registerHookWithAbort } from "./utils/wiring.ts"
  * generation chunk or stream end, only when the gate passed.
  */
 
-/** Prefill payload forwarded to the UI halves; `done` marks the end of a shown prefill. */
+/** Prefill payload forwarded to the UI halves; `done` marks the end of a shown prefill. `id` identifies one tapped stream: a session can have several live at once (host retry + a new prompt), and the UI keys on it so they never overwrite each other. */
 export interface PrefillEventData {
+  id: string
   sessionID: string
   total: number
   cache: number
@@ -84,6 +85,7 @@ export function isGenerationStart(value: unknown): boolean {
 
 /** Per-stream gate + throttle + emit state. One instance per tapped response. */
 export class PrefillTracker {
+  private readonly id: string
   private readonly sessionID: string
   private readonly significantTokens: number
   private readonly now: () => number
@@ -96,11 +98,13 @@ export class PrefillTracker {
   private last: PromptProgress | undefined
 
   constructor(options: {
+    id: string
     sessionID: string
     significantTokens: number
     now?: () => number
     emit: (data: PrefillEventData) => void
   }) {
+    this.id = options.id
     this.sessionID = options.sessionID
     this.significantTokens = options.significantTokens
     this.now = options.now ?? (() => Date.now())
@@ -148,7 +152,7 @@ export class PrefillTracker {
     if (!this.tracking) return
     if (this.lastEmitAt !== undefined && now - this.lastEmitAt < EMIT_INTERVAL_MS) return
     this.lastEmitAt = now
-    this.emit({ sessionID: this.sessionID, ...progress, done: false, at: now })
+    this.emit({ id: this.id, sessionID: this.sessionID, ...progress, done: false, at: now })
   }
 
   private finish(): void {
@@ -158,7 +162,7 @@ export class PrefillTracker {
     const now = this.now()
     if (!this.tracking && this.timeGatePassed(now)) this.tracking = true
     if (!this.tracking || !this.last) return
-    this.emit({ sessionID: this.sessionID, ...this.last, done: true, at: now })
+    this.emit({ id: this.id, sessionID: this.sessionID, ...this.last, done: true, at: now })
   }
 }
 
@@ -167,6 +171,9 @@ export class PrefillTracker {
  * forwarding every byte unchanged, so the downstream parser sees the
  * original stream.
  */
+/** Cap for the tap's unterminated line remainder: a newline-free stream must not grow the buffer without bound. Complete `data:` lines are all the tracker consumes, so an oversized remainder is dropped. */
+export const MAX_SSE_BUFFER = 256 * 1024
+
 export function ssePrefillTransform(tracker: PrefillTracker): TransformStream<Uint8Array, Uint8Array> {
   const decoder = new TextDecoder()
   let buffered = ""
@@ -177,6 +184,7 @@ export function ssePrefillTransform(tracker: PrefillTracker): TransformStream<Ui
       const lines = buffered.split("\n")
       buffered = lines.pop() ?? ""
       for (const line of lines) if (line.startsWith("data:")) tracker.handleLine(line)
+      if (buffered.length > MAX_SSE_BUFFER) buffered = ""
     },
     flush() {
       buffered += decoder.decode()
@@ -234,6 +242,15 @@ export async function wirePrefill(ctx: SetupContext, deps: PrefillDeps): Promise
   const abort = new AbortController()
   const rpc = await ctx.rpc.register(LlamaPrefill, {})
   deps.log("llama-prefill RPC registered")
+  // One id per tapped response: the UI keys prefills by it, so concurrent
+  // streams for one session (retry + new prompt) stay separate entries.
+  // A per-wiring generation segment: the GUI half's Store.Memory survives
+  // hot reloads, so a bare counter restarting at 1 could reuse a live
+  // stream's id and let its `done` clear the new stream.
+  const generation = `${Date.now().toString(36)}${Math.floor(Math.random() * 36 ** 4)
+    .toString(36)
+    .padStart(4, "0")}`
+  let streamSeq = 0
   try {
     const registration = await registerHookWithAbort(ctx, abort, "http.response", (event) => {
       if (abort.signal.aborted) return
@@ -244,6 +261,7 @@ export async function wirePrefill(ctx: SetupContext, deps: PrefillDeps): Promise
       if (response.status !== 200 || !response.body) return
       if (!response.headers.get("content-type")?.includes("text/event-stream")) return
       const tracker = new PrefillTracker({
+        id: `prefill-${generation}-${++streamSeq}`,
         sessionID: event.sessionID,
         significantTokens: deps.significantTokens,
         emit: (data) => {

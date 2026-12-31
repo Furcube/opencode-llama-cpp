@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { TOOL_NAME, wireTool } from "../../src/tool"
+import { wireTool } from "../../src/tool"
 import { DiscoveryManager } from "../../src/discovery"
 import { parseConfig } from "../../src/config"
 import type { PluginDeps } from "../../src/lifecycle"
@@ -89,7 +89,8 @@ describe("llama_models tool", () => {
   it("registers with the expected name", async () => {
     routerServer()
     const { tool } = await setupTool()
-    expect(tool.name).toBe(TOOL_NAME)
+    // Contract literal, not the source constant: the registered tool name is a public contract.
+    expect(tool.name).toBe("llama_models")
     expect(tool.description).toContain("llama.cpp")
   })
 

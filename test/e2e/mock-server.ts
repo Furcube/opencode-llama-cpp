@@ -34,7 +34,7 @@ export function installSanityMockServer() {
       unknownMessage: (modelId) => `unknown model '${modelId ?? ""}'`,
     })
     if (lifecycleReply) return lifecycleReply
-    const staticReply = routerStaticRoutes(url, method)
+    const staticReply = routerStaticRoutes(url, method, loaded)
     if (staticReply) return staticReply
     if (url.includes("/props?model=")) {
       const id = decodeURIComponent(new URL(url).searchParams.get("model") ?? "")

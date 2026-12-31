@@ -33,7 +33,7 @@
     "gui-experimental"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p gui-experimental",
     "lint": "oxlint --max-warnings=0",
     "format": "prettier --write .",
     "format:check": "prettier --check .",

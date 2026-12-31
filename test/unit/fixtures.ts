@@ -264,13 +264,30 @@ export function timeoutError(): Error {
 /** TEST-NET-1 base URL for tests (RFC 5737 — guaranteed unroutable). */
 export const TEST_BASE_URL = "http://192.0.2.10:18080"
 
-/** Static router-server routes shared by the router mocks here and the e2e sanity mock: `/health`, bare `/props`, and `/v1/models`. Each mock keeps its own state model and per-model `/props` handling local. Returns `undefined` for other routes so the caller falls through. */
-export function routerStaticRoutes(url: string, method: string): MockReply | undefined {
+/** Static router-server routes shared by the router mocks here and the e2e sanity mock: `/health`, bare `/props`, and `/v1/models`. `/v1/models` derives each model's `status.value` from `loadedIds` so the listing never disagrees with the mock's per-model `/props` (a real router keeps them consistent); `status.args` are preserved and the base fixture values stand when no set is given. Each mock keeps its own state model and per-model `/props` handling local. Returns `undefined` for other routes so the caller falls through. */
+export function routerStaticRoutes(
+  url: string,
+  method: string,
+  loadedIds?: ReadonlySet<string>,
+): MockReply | undefined {
   if (method !== "GET") return undefined
+  // Liveness-only for the plugin (`client.health()` ignores the body), so the bare shape is fine here.
   if (url.endsWith("/health")) return { body: { status: "ok" } }
   if (url.endsWith("/props")) return { body: ROUTER_PROPS }
-  if (url.endsWith("/v1/models")) return { body: ROUTER_MODELS }
+  if (url.endsWith("/v1/models")) return { body: routerModelsListing(loadedIds) }
   return undefined
+}
+
+/** Router `/v1/models` listing with `status.value` derived from the mock's loaded set (`args` preserved). */
+function routerModelsListing(loadedIds: ReadonlySet<string> | undefined): unknown {
+  if (!loadedIds) return ROUTER_MODELS
+  return {
+    object: "list",
+    data: ROUTER_MODELS.data.map((model) => ({
+      ...model,
+      status: { ...model.status, value: loadedIds.has(model.id) ? "loaded" : "unloaded" },
+    })),
+  }
 }
 
 /** The single model whose load state `routerServer`/`slowLoadRouter` track (their `/props` handlers only ever report it loaded). */
@@ -351,7 +368,7 @@ export function routerServer(state: { loaded: boolean; postLoad?: boolean } = { 
       loadFailure: state.postLoad === false ? { status: 500, body: { error: { message: "no route" } } } : undefined,
     })
     if (lifecycleReply) return lifecycleReply
-    const staticReply = routerStaticRoutes(url, method)
+    const staticReply = routerStaticRoutes(url, method, new Set(state.loaded ? [SERVED_ROUTER_MODEL] : []))
     if (staticReply) return staticReply
     if (url.includes("/props?model=")) {
       const id = decodeURIComponent(new URL(url).searchParams.get("model") ?? "")
@@ -461,7 +478,7 @@ export function slowLoadRouter(opts: { slowPolls: number }) {
       },
     })
     if (lifecycleReply) return lifecycleReply
-    const staticReply = routerStaticRoutes(url, method)
+    const staticReply = routerStaticRoutes(url, method, new Set(postDone ? [SERVED_ROUTER_MODEL] : []))
     if (staticReply) return staticReply
     if (url.includes("/props?model=")) {
       if (!postDone) return { status: 404, body: PROPS_NOT_SERVED }

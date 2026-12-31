@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import type { Plugin } from "@opencode/plugin"
 import { createRecordingSessionHook, eventMatchesTypes } from "./fixtures"
 import {
@@ -189,6 +189,13 @@ interface FakeHost {
   emit: (event: unknown) => void
 }
 
+/** Live fake hosts: a top-level afterEach disposes them so tests that skip cleanup() do not leave the live-stream pollers running. */
+const liveHosts: Array<() => void> = []
+
+afterEach(() => {
+  for (const dispose of liveHosts.splice(0)) dispose()
+})
+
 function fakeHost(options: {
   events?: unknown[]
   subscribeThrows?: boolean
@@ -218,6 +225,7 @@ function fakeHost(options: {
   const listCalls: Array<{ limit?: number; cursor?: string }> = []
   const pages = [...(options.listPages ?? [])]
   const liveQueue: unknown[] = []
+  const streamState = { disposed: false }
   const ctx = {
     session: {
       hook: (name: string, callback: (event: unknown) => void) => sessionHook.hook(name, callback),
@@ -257,8 +265,8 @@ function fakeHost(options: {
           }
           if (options.streamThrowsAfterQueue) throw new Error("stream exploded")
           if (options.streamEnds) return
-          // Live stream: stay open until the caller aborts, like the host.
-          while (!opts?.signal?.aborted) {
+          // Live stream: stay open until the caller aborts (or the test host is disposed), like the host.
+          while (!streamState.disposed && !opts?.signal?.aborted) {
             if (liveQueue.length > 0) {
               const live = liveQueue.shift()
               if (isSubscribed(live)) yield live
@@ -270,6 +278,9 @@ function fakeHost(options: {
       },
     },
   }
+  liveHosts.push(() => {
+    streamState.disposed = true
+  })
   return {
     ctx: ctx as unknown as Plugin.Context,
     hooks,
